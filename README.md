@@ -20,6 +20,25 @@ loopback mock as its API.)
 
 ## Status — what works, and exactly how far that goes
 
+### The version to use: Claude Code 2.1.337, with Opus 5.6 ✅
+
+**2.1.337 (4 December 2026) is the newest Claude Code this project can run.**
+From 2.1.339 on, Anthropic ships machine code with no JavaScript in it, in every
+channel, so `stable` and `latest` cannot run on any external Bun.
+`make binary` downloads 2.1.337, and the pipeline refuses a compiled binary with
+an explanation.
+
+**Opus 5.6** came out later, in 2.1.354. The build adds it to Claude's model
+list, as the default and as `opus`. Its requests carry the same parameters that
+native 2.1.354 sends; the system prompt is the one 2.1.337 has for Opus 5.5.
+⚠️ Measured against a local mock only: Anthropic documents 2.1.354 as the
+minimum for 5.6, and its service can refuse an older version.
+
+`make harness` passes in full against native 2.1.337 on Linux, workflows and
+the sandbox around them included. The macOS build of 2.1.337 passes the same
+parser check and starts under Linux Bun; it has not been run on a Mac. Details:
+[`docs/findings.md`](docs/findings.md) §16.
+
 ### Claude Code 2.1.280: a new shape, verified against the native binary ✅
 
 From **2.1.280** Claude Code is no longer one CommonJS file. It is a
@@ -134,15 +153,13 @@ and the remaining work.
 ## Quickstart
 
 ```bash
-# 1. the last Zig-era Bun, unpacked (not installed, not on PATH)
-mkdir -p "$HOME/.bun-1.3.14"
-curl -fsSL -o /tmp/bun.zip \
-  https://github.com/oven-sh/bun/releases/download/bun-v1.3.14/bun-linux-x64.zip
-unzip -o -j /tmp/bun.zip 'bun-linux-x64/bun' -d "$HOME/.bun-1.3.14"
-chmod +x "$HOME/.bun-1.3.14/bun"
+# 1. the last Zig-era Bun, unpacked and verified (not on PATH)
+make setup
 
-# 2. extract + post-process (installs nothing, writes nothing to the binary)
-BUN_BIN="$HOME/.bun-1.3.14/bun" scripts/build.sh /usr/bin/claude
+# 2. Claude Code 2.1.337 for this platform, verified, then extracted and
+#    post-processed. An installed `claude` is of no use here once it is 2.1.339
+#    or newer. Nothing is installed.
+make binary build
 
 # 3. run it, by full path, with a scratch config dir.
 #    DISABLE_AUTOUPDATER=1 is NOT optional - without it this build can try to

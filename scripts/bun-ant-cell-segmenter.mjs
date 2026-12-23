@@ -1,16 +1,16 @@
 // bun-ant-cell-segmenter.mjs - pure-JavaScript port of Bun.ant.CellSegmenter, the native class that
-// Claude Code 2.1.280's Ink renderer gets from its private Bun fork (bun-internal 1.4.3), so that
+// Claude Code 2.1.337's Ink renderer gets from its private Bun fork (bun-internal 1.4.6), so that
 // the renderer runs on a stock Bun 1.3.14 or on Node >= 22. No dependencies, no Bun APIs.
 //
 //   import { CellSegmenter, installBunAnt } from "./bun-ant-cell-segmenter.mjs";
 //   installBunAnt(globalThis.Bun);   // defines Bun.ant.CellSegmenter unless a native one exists
 //
 // Behaviour is byte-for-byte that of the native implementation, as characterised with an in-process
-// oracle (docs/findings.md 14) and verified differentially
+// oracle (docs/findings.md 14 and 16) and verified differentially
 // (tests/test_cell_segmenter.py; scripts/harness.py --only segmenter). In short:
 //   * segment(): UTF-16 tokenizer for CSI/OSC/DCS/SOS/PM/APC and C1 forms; SGR state machine with
 //     per-slot replacement and opaque sequences; OSC 8 links; uucode-style grapheme clustering with
-//     Unicode 16 break classes and Unicode 17 widths (embedded table measured on the native);
+//     Unicode 16 break classes, Unicode 17 widths and Unicode 18 bidi classes (measured on the native);
 //     interning into graphemes/sgrKeys/sgrCloseKeys/uris (same Array objects for life, mirrored on
 //     return); the capacity rules for short calls (prefix writes, ASCII all-or-nothing block,
 //     kernel-unit interning); reordered=true runs a port of ICU 78.3 ubidi on the UTF-16 bidi text
@@ -67,7 +67,34 @@ const P16 = new Int32Array(0x10000); // props of BMP code points, one lookup in 
   }
   if (cp !== 0x110000) throw new Error("cell-segmenter: corrupt table");
 }
-const propOf = (cp) => (cp < 0x10000 ? P16[cp] : PROP[IDS[cp]]);
+// The table above is Unicode 17. The runtime in Claude Code 2.1.337 (bun-internal 1.4.6, ICU 79.1)
+// is Unicode 18, whose only change that reaches this class is the bidi class of 112 code points:
+// scanned over all of 0-0x10FFFF in 16 contexts, widths and clusters answer as before
+// (docs/findings.md 16). [first, last, class] from DerivedBidiClass-18.0.0.txt against 17.0.0.
+const BIDI_18 = [
+  [0x5c8, 0x5c9, "NSM"], [0xb53, 0xb54, "NSM"], [0x1ade, 0x1adf, "NSM"], [0x1aec, 0x1af0, "NSM"],
+  [0x1b3a, 0x1b3a, "L"], [0x1b3c, 0x1b3c, "L"], [0x1b42, 0x1b42, "L"], [0x208f, 0x208f, "ON"],
+  [0x2e60, 0x2e63, "ON"], [0x10ecb, 0x10ecf, "NSM"], [0x10ef0, 0x10ef9, "NSM"], [0x11df0, 0x11df0, "NSM"],
+  [0x1ced2, 0x1ced4, "ON"], [0x1cedd, 0x1cedf, "ON"], [0x1cef1, 0x1cefd, "ON"], [0x1d127, 0x1d128, "NSM"],
+  [0x1d25b, 0x1d25c, "NSM"], [0x1db00, 0x1db1c, "ON"], [0x1f6d9, 0x1f6d9, "ON"], [0x1f7db, 0x1f7db, "ON"],
+  [0x1f7f1, 0x1f7ff, "ON"], [0x1fa8b, 0x1fa8d, "ON"], [0x1facc, 0x1facc, "ON"], [0x1fadd, 0x1fadd, "ON"],
+  [0x1faeb, 0x1faeb, "ON"], [0x1faf9, 0x1fafa, "ON"],
+];
+let PROP_ALL;
+{
+  const CLASS = { L: 0, NSM: 8, ON: 13 }, added = [];
+  for (const [first, last, cls] of BIDI_18) for (let cp = first; cp <= last; cp++) {
+    // none of the three classes is R or AL, so a code point leaving those stops opening the gate
+    const p = (PROP[IDS[cp]] & ~(31 << 12) & ~F_RTL) | (CLASS[cls] << 12);
+    let id = PROP.indexOf(p);
+    if (id < 0) { id = added.indexOf(p); if (id < 0) id = added.push(p) - 1; id += PROP.length; }
+    if (id > 255) throw new Error("cell-segmenter: property ids overflow");
+    IDS[cp] = id;
+    if (cp < 0x10000) P16[cp] = p;
+  }
+  PROP_ALL = Int32Array.from([...PROP, ...added]);
+}
+const propOf = (cp) => (cp < 0x10000 ? P16[cp] : PROP_ALL[IDS[cp]]);
 
 // ------------------------------------------------------------------------------------------------
 // Grapheme break state machine (uucode computeGraphemeBreakNoControl, as used by the native)
@@ -201,7 +228,8 @@ function parseSgr(str) {
     for (let j = 0; j < str.length; j++) { const c = str.charCodeAt(j); if (c < 0x30 || c > 0x39) break; any = true; f = f * 10 + (c - 48); if (f > 255) f = 256; }
     let slot = SLOT_UNKNOWN, end = 0;
     if (any && f > 0 && f <= 255 && !IS_END[f] && SLOT[f] !== SLOT_UNKNOWN) { slot = SLOT[f]; end = END_OF[f]; }
-    return [entryFor(str, slot, end, true)];
+    // and it keeps 32 characters of its parameters, so two that differ later are one entry
+    return [entryFor(str.length > 32 ? str.slice(0, 32) : str, slot, end, true)];
   }
   const ops = [];
   for (let k = 0; k < nf; k++) {
@@ -269,9 +297,11 @@ function removeSlot(list, slot) {
 // Bidi levels: a port of ICU 78.3 ubidi.cpp (ubidi_setPara with paraLevel UBIDI_DEFAULT_LTR, the
 // default reordering mode, no options, no prologue/epilogue). The native segmenter runs ICU on the
 // UTF-16 bidi text, so this port works on UTF-16 code units exactly like ICU: the lead surrogate of
-// a supplementary character is BN. ICU quirks are kept on purpose (for example, without explicit
-// codes the paired-bracket state at a paragraph separator is reset with the level of the paragraph
-// that ends, not of the one that starts).
+// a supplementary character is BN. One departure from ICU's text, because the native departs from it:
+// without explicit codes ICU resets the paired-bracket state at a paragraph separator with the level
+// of the paragraph that ENDS, which made a digit opening the next paragraph read as if it followed
+// that paragraph's text. bun-internal 1.4.3 did the same; 1.4.6 resolves each paragraph from its own
+// level (26,840 strings with a U+2029, measured), so the level passed is the starting paragraph's.
 // ------------------------------------------------------------------------------------------------
 const D_L = 0, D_R = 1, D_EN = 2, D_ES = 3, D_ET = 4, D_AN = 5, D_CS = 6, D_B = 7, D_S = 8, D_WS = 9, D_ON = 10,
   D_LRE = 11, D_LRO = 12, D_AL = 13, D_RLE = 14, D_RLO = 15, D_PDF = 16, D_NSM = 17, D_BN = 18, D_FSI = 19,
@@ -594,7 +624,7 @@ function resolveExplicitLevels(B) {
         if (dirProp === D_B) {
           if (i + 1 < n) {
             if (text[i] === 0x0d && text[i + 1] === 0x0a) continue;
-            bracketProcessB(bd, level);
+            bracketProcessB(bd, B.paras[pi + 1].level);
           }
           continue;
         }
@@ -1089,7 +1119,7 @@ function replacementWidth(S, str) {
       }
       if (len === 1) { i++; continue; }
     }
-    const p = cp < 0x10000 ? P16[cp] : PROP[IDS[cp]];
+    const p = cp < 0x10000 ? P16[cp] : PROP_ALL[IDS[cp]];
     const g = (p >> 3) & 31;
     let w = (p >> 8) & 3;
     if (!S.amb && (p & P_AMB)) w = 2;
@@ -1384,7 +1414,7 @@ function segmentPass(S, C, text) {
       i += len;
       continue;
     }
-    const p = cp < 0x10000 ? P16[cp] : PROP[IDS[cp]];
+    const p = cp < 0x10000 ? P16[cp] : PROP_ALL[IDS[cp]];
     if ((p & P_KERN) !== 0 && len === 1 && kernelNextSafe(text, i + 1) &&
         (!C.clOpen || (GB[(C.gbState * NG + C.prevCls) * NG + G_OTHER] & 1) !== 0)) {
       // ---- kernel run: single-unit clusters (gcb Other, width 1-2) whose next unit cannot join
@@ -1503,7 +1533,7 @@ function bidiReorder(S, C, text, count) {
       if (k < count) cellPos[k++] = nb; bt[nb++] = 0xfffd;
       prevCls = 0; i += len; continue;
     }
-    const p = cp < 0x10000 ? P16[cp] : PROP[IDS[cp]];
+    const p = cp < 0x10000 ? P16[cp] : PROP_ALL[IDS[cp]];
     const g = (p >> 3) & 31;
     let w = (p >> 8) & 3;
     if (!S.amb && (p & P_AMB)) w = 2;

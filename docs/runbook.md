@@ -429,8 +429,11 @@ manual command fenced off too. `scripts/build.sh` prints the run command with
 
 ### Moving to a new Claude version
 
-The way forward is always: get the new **native** binary and rebuild. Your
-artifacts keep running the version you extracted until you do.
+**There is no newer version to move to** at the time of writing (2026-12-23):
+2.1.339 and later contain no JavaScript ([findings.md](./findings.md) §16), and
+`make binary` stops at 2.1.337. What follows applies to any release that has
+source: get the **native** binary and rebuild. Your artifacts keep running the
+version you extracted until you do.
 
 ```bash
 BUN_BIN="$HOME/.bun-1.3.14/bun" scripts/build.sh "$NATIVE"

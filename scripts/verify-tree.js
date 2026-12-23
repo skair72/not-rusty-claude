@@ -79,6 +79,12 @@ for (const mod of manifest.modules) {
   }
   // a realm entry (the hooks Worker) gains one leading import of the polyfill
   if (after.length === before.length + 1 && after[0].path.endsWith("/bun-ant.mjs")) after = after.slice(1);
+  // a module that makes a context for mods gains one leading import of ours
+  // (postprocess.py _lock_contexts)
+  else if (after.length === before.length + 1 && now.includes("__nrcSandbox}from")) {
+    const spec = now.match(/import\{__nrcSandbox\}from"([^"]+)"/)?.[1];
+    if (after[0].path === spec) after = after.slice(1);
+  }
   if (before.length !== after.length) {
     problems.push(`${rel}: ${before.length} import records before the rewrite, ${after.length} after`);
     continue;

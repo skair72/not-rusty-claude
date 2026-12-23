@@ -414,6 +414,10 @@ SEARCH_GATE_OFF = re.compile(_SEARCH_GATE_SHAPE % "false")
 # (measured true on both builds; an importing module could call it by any alias).
 SHADOW_GEN = re.compile(
     r"function\s+([\w$]+)\s*\(\s*\)\s*\{\s*if\s*\(\s*!\s*([\w$]+)\s*\(\s*\)\s*\)\s*return\s+null\s*;"
+    # 2.1.337 computes the guards of the two functions first: `let e=wtr();`.
+    # Only that bare call is let through - it cannot return, so the guard
+    # before it is still the only thing deciding whether the list is emitted.
+    r"(?:\s*let\s+[\w$]+\s*=\s*[\w$]+\s*\(\s*\)\s*;)?"
     r'\s*return\s*\[\s*"unalias find 2>/dev/null \|\| true"\s*,\s*"unalias grep 2>/dev/null \|\| true"')
 # What shows shadowing code is present: the generator's own literal, the
 # snapshot builder's comment, and the generator's two calls of the
@@ -718,6 +722,13 @@ BUN_ANT_FILES = ("bun-ant.mjs", "bun-ant-cell-segmenter.mjs")
 # (src/plugins/functionHooks/hooks-worker/hooks-worker.js).
 TREE_REF = re.compile(r"""(["'])/\$bunfs/root/([^"'\s`\\]+)\1""")
 
+# 2.1.337 also builds one such path at run time: `/$bunfs/root/${e}`, where e is
+# the file name of an addon (clipboard-napi.node, audio-capture.node; reached
+# when the flag tengu_floating_raccoon is on). Only the whole-name form is
+# rewired. Files and addons keep their names under root/, so it finds them; a
+# text or extensionless module would be ENOENT, never another module's bytes.
+TREE_TEMPLATE = re.compile(r"`/\$bunfs/root/\$\{([A-Za-z_$][\w$]*)\}`")
+
 # What precedes a reference decides how it may be rewritten. A static
 # `import`/`export ... from` specifier must stay a string literal, so it becomes
 # a RELATIVE specifier; so do import() and a require() that resolves against
@@ -852,6 +863,9 @@ def transform_module(code, rel, by_path):
         return "(import.meta.dirname+" + json.dumps("/" + up) + ")"
 
     code = TREE_REF.sub(sub, code)
+    up = "" if not here else posixpath.relpath(".", here) + "/"
+    code, counts["templates"] = TREE_TEMPLATE.subn(
+        lambda m: "`${import.meta.dirname}/" + up + "${" + m.group(1) + "}`", code)
     counts["prefix_constants"] = len(PREFIX_CONSTANT.findall(code))
     counts["leftovers"] = sorted(set(LEFTOVER_BUNFS.findall(PREFIX_CONSTANT.sub("", code))))
     counts["build_paths"] = sorted(set(BUILD_PATH_LEAK.findall(code)))
@@ -890,7 +904,296 @@ def _bun_ant_source_dir():
 SELF_SPAWNS = (
     ('command:process.execPath,args:["--claude-in-chrome-mcp"]',
      'command:process.execPath,args:[process.argv[1],"--claude-in-chrome-mcp"]'),
+    # macOS only: the computer-use MCP server (2.1.337, setupComputerUseMCP)
+    ('command:process.execPath,args:["--computer-use-mcp"]',
+     'command:process.execPath,args:[process.argv[1],"--computer-use-mcp"]'),
 )
+# `claude --worktree --tmux` re-runs itself inside tmux:
+#   b=E.length>0?["env",...E,process.execPath]:[process.execPath],R=[...]
+TMUX_SPAWN = re.compile(
+    r'(\?\["env",\.\.\.[\w$]+,process\.execPath)(\]:\[process\.execPath)(\])')
+# 2.1.337 moved the Chrome flag into a module constant:
+#   var ha="claude-in-chrome",...,t="--claude-in-chrome-mcp"; ...
+#   function Ost(){return{type:"stdio",command:process.execPath,args:[t],scope:"dynamic"}}
+# The function takes no parameters, so `t` is the module's own - provided the
+# module binds that name once, to that flag, which _give_entry() checks.
+CONST_SPAWN = re.compile(
+    r'(function\s+[\w$]+\(\)\{return\{type:"stdio",command:process\.execPath,args:\[)'
+    r'([A-Za-z_$][\w$]*)(\],scope:"dynamic"\}\})')
+SPAWN_FLAGS = ("--claude-in-chrome-mcp", "--computer-use-mcp")
+# An MCP server config still pointing at a bare process.execPath afterwards.
+UNGIVEN_SPAWN = re.compile(
+    r'type:"stdio",command:process\.execPath,args:\[(?!process\.argv\[1\])[^\]]{0,80}\]')
+
+
+def _give_entry(code):
+    """Add the entry to every self-spawn in one module. Returns (code, n)."""
+    n = 0
+    for old, new in SELF_SPAWNS:
+        n += code.count(old)
+        code = code.replace(old, new)
+    code, k = TMUX_SPAWN.subn(r"\1,process.argv[1]\2,process.argv[1]\3", code)
+    n += k
+
+    def const(m):
+        nonlocal n
+        bound = re.findall(r'(?<![\w$.])%s\s*=(?![=>])\s*("[^"]*")?' % re.escape(m.group(2)), code)
+        if len(bound) != 1 or bound[0].strip('"') not in SPAWN_FLAGS:
+            return m.group(0)
+        n += 1
+        return m.group(1) + "process.argv[1]," + m.group(2) + m.group(3)
+
+    return CONST_SPAWN.sub(const, code), n
+
+
+# Claude runs workflow scripts, and the code of installed mods, in node:vm
+# contexts it hardens. Stock Bun 1.3.14 gets two things wrong there that
+# bun-internal 1.4.6 does not (measured, docs/findings.md 16):
+#
+#  1. createContext(DONT_CONTEXTIFY) returns a stand-in instead of the context's
+#     global. Claude checks for that and refuses ("This Bun is too old to run
+#     scripts"), so every workflow would die. The real global is one
+#     runInContext("this") away and passes the check, but then
+#     `delete globalThis.Proxy` does nothing inside and the hardening throws.
+#  2. A context made around an ordinary object behaves - except that a refused
+#     redefinition of a global throws a TypeError from the realm that OBJECT was
+#     created in. For an object of ours that is the host: its constructor's
+#     constructor is the host's Function, and the script is out. The mods
+#     sandboxes are made this way in Claude's own code.
+#
+# So where stock Bun needs an ordinary object, it gets one created in a realm of
+# its own: no Function constructors, no code generation, and Claude's own
+# hardening applied, without which Error.prepareStackTrace in that realm still
+# hands out host objects. A script that provokes the TypeError then holds frozen
+# intrinsics of an empty realm. The result is judged by behaviour, once per
+# process, and a runtime that fails is refused with Claude's own error.
+CONTEXT_MARKER = "This Bun is too old to run scripts"
+CONTEXT_HOST = re.compile(
+    r'(?P<head>function [\w$]+\((?P<opts>[\w$]+)\)\{let (?P<ctx>[\w$]+)=(?P<make>[\w$]+)'
+    r'\((?P<vm>[\w$]+)\.constants\.DONT_CONTEXTIFY,(?P=opts)\);)'
+    r'if\((?P<run>[\w$]+)\("this",(?P=ctx)\)!==(?P=ctx)\)'
+    r'throw (?P<error>Error\("This Bun is too old to run scripts\.[^"\\]*"\));return (?P=ctx)\}')
+CONTEXT_PARTS = {
+    "harden_a": r"""function ([\w$]+)\(([\w$]+)\)\{[\w$]+\.runInContext\("'use strict'; delete Error\.captureStackTrace",\2\)\}""",
+    "harden_b": r'function ([\w$]+)\([\w$]+,[\w$]+,[\w$]+="scripts"\)\{',
+    "no_import": r'(?<![\w$.])([\w$]+)=Object\.freeze\(\{importModuleDynamically:',
+}
+SANDBOX_NAME = "__nrcSandbox"
+SANDBOX_SOURCE = (
+    'var __nrcWhole;'
+    'function __nrcLocked(){let r=%(make)s({__proto__:null},{codeGeneration:{strings:!1,wasm:!1}}),'
+    's=%(run)s("\'use strict\';for(const f of[function(){},function*(){},async()=>{},async function*(){}])'
+    'delete Object.getPrototypeOf(f).constructor;({__proto__:null})",r);'
+    '%(harden_a)s(r);%(harden_b)s(r,%(no_import)s);return s}'
+    'function __nrcJudge(){let t=%(make)s(__nrcLocked(),{codeGeneration:{strings:!1,wasm:!1}}),'
+    'v=%(run)s("(()=>{\'use strict\';let e;Object.defineProperty(globalThis,\'x\',{value:1});'
+    'try{Object.defineProperty(globalThis,\'x\',{value:2})}catch(x){e=x}'
+    'delete globalThis.Proxy;return{__proto__:null,e,p:typeof Proxy}})()",t);'
+    'if(v.p!=="undefined"||typeof v.e!=="object")return!1;'
+    'for(let p=v.e;p;p=Object.getPrototypeOf(p))if(p===Object.prototype)return!1;return!0}'
+    'function __nrcSandbox(){if(!(__nrcWhole??=__nrcJudge()))throw %(error)s;return __nrcLocked()}')
+
+
+def _lock_contexts(codes):
+    """Rewrite the module that makes script contexts, and every module that
+    makes one around an object of its own. Returns (codes, counts, errors);
+    codes maps the output path to the code. A graph without Claude's check has
+    nothing to rewrite."""
+    counts = {"context_globals": 0, "mod_sandboxes": 0}
+    homes = [out for out, code in codes.items() if CONTEXT_MARKER in code]
+    if not homes:
+        return codes, counts, []
+    again = "Re-measure it (docs/findings.md 16); do not remove the check."
+    if len(homes) > 1:
+        return codes, counts, ["%d modules check a script context's global (%r): %s. %s"
+                               % (len(homes), CONTEXT_MARKER, ", ".join(sorted(homes)), again)]
+    home, code = homes[0], codes[homes[0]]
+    found = list(CONTEXT_HOST.finditer(code))
+    if len(found) != 1 or code.count(CONTEXT_MARKER) != 1 or SANDBOX_NAME in code:
+        return codes, counts, [
+            "%s checks a script context's global (%r) in a shape CONTEXT_HOST does not know "
+            "- stock Bun fails that check, so every workflow would die in this build. %s"
+            % (home, CONTEXT_MARKER, again)]
+    names = found[0].groupdict()
+    for part, shape in CONTEXT_PARTS.items():
+        hits = [m.group(1) for m in re.finditer(shape, code)]
+        if len(hits) != 1:
+            return codes, counts, ["%s: CONTEXT_PARTS[%r] matched %d time(s), not once, so script "
+                                   "contexts cannot be locked. %s" % (home, part, len(hits), again)]
+        names[part] = hits[0]
+
+    exported = {}
+    for clause in re.findall(r"export\{([^}]*)\}", code):
+        for item in clause.split(","):
+            local, _, public = item.strip().partition(" as ")
+            exported[local] = public or local
+    make = names["make"]
+    codes, errors = dict(codes), []
+
+    def sandboxes(out, text, local):
+        """Every context made with `local`: around a throwaway literal it only
+        runs Claude's own code; around a named object, that object is locked."""
+        n = 0
+        named = re.compile(r"(let ([\w$]+)=)[\w$]+\(\)(,[\w$]+=%s\(\2,)" % re.escape(local))
+        text, n = named.subn(r"\1%s()\3" % SANDBOX_NAME, text)
+        calls = re.findall(r"(?<![\w$.])(?<!function )%s\(([^,)]*)" % re.escape(local), text)
+        known = sum(a in ("{__proto__:null}", "{}") or a.endswith(".constants.DONT_CONTEXTIFY")
+                    for a in calls)
+        if known + n != len(calls):
+            errors.append("%s makes %d script context(s) in a shape _lock_contexts does not know, "
+                          "and on stock Bun code in them could reach the host. %s"
+                          % (out, len(calls) - known - n, again))
+        return text, n
+
+    for out in sorted(codes):
+        if out == home or make not in exported:
+            continue
+        text = codes[out]
+        for clause, spec in re.findall(r'import\{([^}]*)\}from"(\.{1,2}/[^"]+)"', text):
+            if posixpath.normpath(posixpath.join(posixpath.dirname(out), spec)) != home:
+                continue
+            for item in clause.split(","):
+                public, _, local = item.strip().partition(" as ")
+                if public != exported[make]:
+                    continue
+                text, n = sandboxes(out, text, local or public)
+                if n:
+                    at = _after_header(text)
+                    text = '%simport{%s}from"%s";\n%s' % (text[:at], SANDBOX_NAME, spec, text[at:])
+                    counts["mod_sandboxes"] += n
+        codes[out] = text
+
+    code, n = sandboxes(home, code, make)
+    counts["mod_sandboxes"] += n
+    code = CONTEXT_HOST.sub(
+        lambda m: '%sif(%s("this",%s)!==%s)%s=%s(%s(),%s);return %s}%s' % (
+            m["head"], m["run"], m["ctx"], m["ctx"], m["ctx"], m["make"], SANDBOX_NAME,
+            m["opts"], m["ctx"], SANDBOX_SOURCE % names), code)
+    codes[home] = code.rstrip("\n") + "\nexport{%s};\n" % SANDBOX_NAME
+    counts["context_globals"] = 1
+    return codes, counts, errors
+
+
+# Claude lets a script run only with bun's own processTicksAndRejections off the
+# stack, and waits for that one event-loop turn at a time:
+#   async function hBe(){await void 0;let e=s();
+#     while(e!=="clean")await si(),e=e==="tick"?s():"clean"}
+# On bun-internal 1.4.6 one turn does it. On stock Bun, once anything has called
+# process.nextTick, every promise continuation there is runs on top of that
+# frame, so the loop never ends and a workflow hangs without a word. The stack is
+# clean inside a setImmediate callback; draining the microtasks right there runs
+# what waits on this function on that same clean stack (docs/findings.md 16).
+TICK_MARKER = '"processTicksAndRejections"'
+TICK_WAIT = re.compile(
+    r'(async function [\w$]+\(\)\{await void 0;let ([\w$]+)=([\w$]+)\(\);while\(\2!=="clean"\)await )'
+    r'[\w$]+\(\)(,\2=\2==="tick"\?\3\(\):"clean"\})')
+TICK_TURN = ('new Promise((r)=>setImmediate(()=>{r(),'
+             'import.meta.require("bun:jsc").drainMicrotasks()}))')
+
+
+def _clean_ticks(codes):
+    """Returns (codes, count, errors) - see TICK_WAIT."""
+    codes, total, errors = dict(codes), 0, []
+    for out, code in codes.items():
+        if TICK_MARKER not in code:
+            continue
+        codes[out], n = TICK_WAIT.subn(lambda m: m[1] + TICK_TURN + m[4], code)
+        total += n
+        if n != 1:
+            errors.append(
+                "%s waits for a stack without %s in a shape TICK_WAIT does not know (%d matched) "
+                "- on stock Bun that wait can last for ever, and every workflow with it. "
+                "Re-measure it (docs/findings.md 16)." % (out, TICK_MARKER, n))
+    return codes, total, errors
+
+
+# A built-in plugin (the /diff panel, spinner tips, AGENTS.md ...) hands its hooks
+# module over in one of two forms:
+#   var ZI=(e,t,o)=>Fg()?Ko(t,o(),e):{module:t,folder:e};
+# In a standalone, Ko packs the code and scan the build carries. Anywhere else
+# Claude expects its own source tree and looks for <folder>/hooks/register.ts,
+# which no release contains: on 2.1.337 every one of the 18 failed to load. The
+# packed form is in the extracted graph too, so that is the form it gets.
+BUILTIN_HOOKS = re.compile(
+    r'(=\(([\w$]+),([\w$]+),([\w$]+)\)=>)[\w$]+\(\)\?([\w$]+\(\3,\4\(\),\2\)):\{module:\3,folder:\2\}')
+
+
+def _embed_builtin_hooks(codes):
+    codes, total = dict(codes), 0
+    for out, code in codes.items():
+        if ",folder:" in code:
+            codes[out], n = BUILTIN_HOOKS.subn(r"\1\5", code)
+            total += n
+    return codes, total
+
+
+# Opus 5.6 came with 2.1.354, and nothing after 2.1.337 can be run here. Claude's
+# model catalog says how a model is added: "On model launch add one entry to
+# `models` below". 2.1.354 sends the same max_tokens, effort, thinking, betas and
+# price for 5.6 as for 5.5 (measured against scripts/mock-messages-api.mjs,
+# docs/findings.md 16), so the entry is 5.5's with the names and the knowledge
+# cutoff 2.1.354 gives it; `opus` and "latest Opus" move to it as they did there.
+# What the third-party clouds offer was not measured, so their defaults stay.
+# Two lists outside the catalog name every model: the ids the catalog may use
+# (without it Claude dies on start), and the models in order of release.
+CATALOG_MARKER = "Hand-maintained baked-in model catalog"
+NEW_MODEL, NEW_MODEL_FROM = "claude-opus-5-6", "claude-opus-5-5"
+NEW_MODEL_TEXT = ((NEW_MODEL_FROM, NEW_MODEL), ("Opus 5.5", "Opus 5.6"),
+                  ('knowledge_cutoff:"June 2026"', 'knowledge_cutoff:"October 2026"'),
+                  ("VERTEX_REGION_CLAUDE_5_5_OPUS", "VERTEX_REGION_CLAUDE_5_6_OPUS"))
+
+NEW_MODEL_LISTS = (
+    ("model ids", re.compile(r'(=\["claude-3-5-haiku",[^\]]*"%s")' % NEW_MODEL_FROM)),
+    ("release order", re.compile(r'(=\["claude-opus-4-0",[^\]]*"%s"[^\]]*)(?=\])' % NEW_MODEL_FROM)))
+
+
+def _object_at(code, i):
+    """The {...} literal starting at i (no brace occurs inside its strings)."""
+    depth = 0
+    for j in range(i, len(code)):
+        depth += {"{": 1, "}": -1}.get(code[j], 0)
+        if depth == 0:
+            return code[i:j + 1]
+    return None
+
+
+def _add_model(codes):
+    """Returns (codes, applied, errors). A graph without the catalog, or whose
+    catalog has the model already, is left alone."""
+    homes = [o for o, c in codes.items() if CATALOG_MARKER in c]
+    if not homes or any('{id:"%s"' % NEW_MODEL in codes[o] for o in homes):
+        return codes, 0, []
+    out, code = homes[0], codes[homes[0]]
+    at = code.find('{id:"%s"' % NEW_MODEL_FROM)
+    entry = _object_at(code, at) if at >= 0 else None
+    new = entry
+    for old, text in NEW_MODEL_TEXT:
+        if entry and old not in entry:
+            entry = None
+        new = new.replace(old, text) if entry else None
+    edits = [] if not entry else [
+        (entry, entry + "," + new),
+        ('aliases:{opus:{default:"%s"' % NEW_MODEL_FROM, 'aliases:{opus:{default:"%s"' % NEW_MODEL),
+        (',opus:"%s",' % NEW_MODEL_FROM, ',opus:"%s",' % NEW_MODEL),
+        ('"%s":"opus55"' % NEW_MODEL_FROM, '"%s":"opus55","%s":"opus56"' % (NEW_MODEL_FROM, NEW_MODEL)),
+        ('["opus55","opus5",', '["opus56","opus55","opus5",')]
+    bad = [old[:60] for old, _ in edits if code.count(old) != 1]
+    if len(homes) != 1 or not entry or bad:
+        return codes, 0, ["%s: the model catalog has changed shape, so %s cannot be added (%s). "
+                          "Re-measure it (docs/findings.md 16)."
+                          % (out, NEW_MODEL, "; ".join(bad) or "no usable %s entry" % NEW_MODEL_FROM)]
+    for old, text in edits:
+        code = code.replace(old, text)
+    codes = dict(codes, **{out: code})
+    for what, shape in NEW_MODEL_LISTS:
+        hits = [o for o, c in codes.items() if '"%s"' % NEW_MODEL_FROM in c and shape.search(c)]
+        if len(hits) != 1 or len(shape.findall(codes[hits[0]])) != 1:
+            return codes, 0, ["the list of %s was found in %d module(s), not one, so %s cannot be "
+                              "added and Claude would not start. Re-measure it (docs/findings.md 16)."
+                              % (what, len(hits), NEW_MODEL)]
+        codes[hits[0]] = shape.sub(r'\1,"%s"' % NEW_MODEL, codes[hits[0]])
+    return codes, 1, []
+
 
 STAGE_NAME = ".root.partial"
 
@@ -930,7 +1233,8 @@ def transform_tree(d):
                     "keeps it)." % src_root]
     totals = {"modules": len(modules), "js": 0, "text": 0, "copied": 0,
               "specifier": 0, "expression": 0, "text_refs": 0,
-              "prefix_constants": 0, "self_spawns": 0, "realm_entries": [],
+              "prefix_constants": 0, "self_spawns": 0, "templates": 0,
+              "context_globals": 0, "mod_sandboxes": 0, "tick_waits": 0, "builtin_hooks": 0, "models_added": 0, "ungiven_spawns": [], "realm_entries": [],
               "leftovers": [], "build_paths": set()}
 
     # Two modules must never land on one file: `cli` gains .js and a text
@@ -975,10 +1279,10 @@ def transform_tree(d):
                 continue
             bindings |= set(_REQUIRE_BINDING.findall(code))
             code, c = transform_module(code, out, by_path)
-            for old, new in SELF_SPAWNS:
-                if old in code:
-                    totals["self_spawns"] += code.count(old)
-                    code = code.replace(old, new)
+            code, n = _give_entry(code)
+            totals["self_spawns"] += n
+            totals["ungiven_spawns"] += ["%s: %s" % (out, x) for x in UNGIVEN_SPAWN.findall(code)]
+            totals["templates"] += c["templates"]
             totals["prefix_constants"] += c["prefix_constants"]
             missing |= c["missing"]
             bad_text |= c["bad_text"]
@@ -1031,6 +1335,16 @@ def transform_tree(d):
         codes, search = _apply_search_gate({out: code for out, code in js_out.values()})
         for vfs, (out, _) in js_out.items():
             js_out[vfs] = (out, codes[out])
+        codes, counts, problems = _lock_contexts({out: code for out, code in js_out.values()})
+        codes, counts["tick_waits"], more = _clean_ticks(codes)
+        problems += more
+        codes, counts["builtin_hooks"] = _embed_builtin_hooks(codes)
+        codes, counts["models_added"], more = _add_model(codes)
+        problems += more
+        for vfs, (out, _) in js_out.items():
+            js_out[vfs] = (out, codes[out])
+        totals.update(counts)
+        errors.extend(problems)
     totals.update(search_gate=search["applied"], search_gate_name=search["name"],
                   search_gate_module=search["module"],
                   search_gate_reason=search["reason"])
@@ -1123,8 +1437,18 @@ def main_tree(d):
               f"(of which text-module requires: {totals['text_refs']})")
         print(f"VFS prefix constants   : {totals['prefix_constants']} "
               "(left alone: the Windows prefix, compared against, not a path)")
+        print(f"paths built at run time: {totals['templates']}  "
+              "(`/$bunfs/root/${name}`, resolved against root/)")
         print(f"self-spawns given entry: {totals['self_spawns']}  "
-              "(--claude-in-chrome-mcp: process.execPath is bun here)")
+              "(process.execPath is bun here, not claude)")
+        print(f"script context globals : {totals['context_globals']}  "
+              f"(and {totals['mod_sandboxes']} mod sandbox(es), made in a locked realm)")
+        print(f"waits for a clean stack: {totals['tick_waits']}  "
+              "(before a script runs; stock bun needs its own way there)")
+        print(f"built-in plugin hooks  : {totals['builtin_hooks']}  "
+              "(loaded from the build, not from Anthropic's source tree)")
+        print(f"models added           : {totals['models_added']}  "
+              f"({NEW_MODEL if totals['models_added'] else 'none'})")
         print(f"realms given Bun.ant   : {len(totals['realm_entries'])}  "
               f"({', '.join(totals['realm_entries']) or 'none'})")
         print("image shim applied     : 0  (not applicable: this build has no "
@@ -1133,12 +1457,15 @@ def main_tree(d):
             print(_search_gate_line(totals))
         for path in sorted(totals["build_paths"]):
             sys.stderr.write(f"note: build-machine path still present: {path}\n")
-        if totals["self_spawns"] == 0:
+        for spawn in totals["ungiven_spawns"]:
             sys.stderr.write(
-                "warning: the Claude-in-Chrome MCP self-spawn shape was not "
-                "found, so it was not given the entry; if this release still "
-                "spawns process.execPath with --claude-in-chrome-mcp, that "
-                "server will run `bun --claude-in-chrome-mcp` and never start\n")
+                "warning: an MCP server Claude spawns as itself was not given the "
+                "entry, so it will run bare bun and never start: %s\n" % spawn)
+        if totals["self_spawns"] == 0 and not totals["ungiven_spawns"]:
+            sys.stderr.write(
+                "warning: no self-spawn was found to give the entry to; if this "
+                "release still spawns process.execPath with --claude-in-chrome-mcp, "
+                "that server will run `bun --claude-in-chrome-mcp` and never start\n")
     if re.search(r"[#?%]", os.path.abspath(d)):
         # The hooks Worker's URL is built as new URL(`file://${path}`), so an
         # install path containing these reads as a fragment, a query or an

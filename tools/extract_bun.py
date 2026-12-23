@@ -31,6 +31,11 @@ byte (record offset 50), never by counting modules or matching names:
               manifest.json records what each one is, for postprocess.py to
               rewire. Nothing is inlined, so nothing may be dropped.
 
+A third kind is REFUSED. From 2.1.339 every platform's binary is compiled ahead
+of time (docs/findings.md section 15): the module table is still there, but
+every JavaScript module in it is 0 bytes long and the program is machine code
+for the Bun inside the binary. There is no source to extract.
+
 Usage:
   ./extract_bun.py <binary> <out-dir>
 """
@@ -112,9 +117,54 @@ ELF_MAGIC_LE = 0x464C457F
 PE_MAGIC = b"MZ"
 
 
+# The newest release whose binaries still carry JavaScript source, probed on all
+# eight platforms 2026-12-23 (docs/findings.md section 15). 2.1.338 was never
+# published; 2.1.339 is the first compiled one. Makefile's default `make binary`
+# version is the same number, and tests/test_makefile.py keeps them equal.
+LAST_SOURCE_VERSION = "2.1.337"
+
+
 def die(msg):
     sys.stderr.write(f"error: {msg}\n")
     sys.exit(1)
+
+
+def die_compiled(evidence):
+    """Refuse a binary whose JavaScript was compiled away.
+
+    Worth its own sentence: before this check the extractor wrote the empty
+    modules out as empty files, every later step passed on them, and build.sh
+    announced a good build of a program that did nothing (2.1.357, measured).
+    """
+    die(f"this Claude Code release is compiled ahead of time: {evidence}.\n"
+        "       It holds machine code for the Bun inside the binary and no JavaScript\n"
+        "       source, so there is nothing an external Bun could run. Every release\n"
+        "       from 2.1.339 on ships this way, on every platform. The newest one\n"
+        f"       that still has its source is {LAST_SOURCE_VERSION}:\n"
+        f"         make binary VERSION={LAST_SOURCE_VERSION} && make build")
+
+
+def refuse_compiled(payload, table, count, entry_point_id):
+    """die_compiled() when the JavaScript modules have no source.
+
+    An emptied module is unmistakable: the smallest of the 4,233 JavaScript
+    modules in linux-x64 2.1.337 is 190 bytes, its licence header alone. In a
+    code-split graph one empty module is one chunk whose code is missing, so
+    any of them refuses; the legacy shape only ever runs its entry.
+    """
+    def record(i):
+        rec = table[i * MODULE_RECORD_SIZE:(i + 1) * MODULE_RECORD_SIZE]
+        name_off, name_size, _, size = struct.unpack_from("<IIII", rec, 0)
+        name = payload[name_off:name_off + name_size].decode("utf-8", "replace")
+        return name, size, rec[49], rec[50]
+
+    esm = record(entry_point_id)[3] == FORMAT_ESM
+    js = [(i, record(i)) for i in range(count)
+          if LOADERS.get(record(i)[2]) in JS_LOADERS]
+    empty = [r[0] for i, r in js if r[1] == 0 and (esm or i == entry_point_id)]
+    if empty:
+        die_compiled(f"{len(empty)} of its {len(js)} JavaScript modules are 0 bytes "
+                     f"long ({', '.join(empty[:3])}{', ...' if len(empty) > 3 else ''})")
 
 
 def find_bun_section_macho(buf):
@@ -142,6 +192,7 @@ def find_bun_section_macho(buf):
             "- corrupt or hostile header")
     off = HEADER_SIZE  # load commands begin after the 32-byte header
     LC_SEGMENT_64 = 0x19
+    compiled = False
     for _ in range(ncmds):
         if off + 8 > len(buf):
             die("Mach-O load command table extends past end of file "
@@ -155,6 +206,7 @@ def find_bun_section_macho(buf):
                 "(truncated or corrupt binary)")
         if cmd == LC_SEGMENT_64 and cmdsize >= SEGMENT_64_HEADER:
             segname = buf[off + 8:off + 24].split(b"\0", 1)[0].decode("ascii", "replace")
+            compiled = compiled or segname == "__BUN_CODE"
             if segname == "__BUN":
                 nsects = struct.unpack_from("<I", buf, off + 0x40)[0]
                 if nsects > MAX_SECTIONS:
@@ -174,6 +226,11 @@ def find_bun_section_macho(buf):
                         return offset, size
                     s += SECTION_64_SIZE
         off += cmdsize
+    if compiled:
+        # 2.1.339+ on macOS: the graph is split over __BUN,__bun_data and
+        # __BUN_CODE,__bun_code, and the __bun section is gone.
+        die_compiled("its Mach-O has a __BUN_CODE segment of machine code where "
+                     "the __BUN,__bun module graph used to be")
     die("Mach-O has no __BUN,__bun section")
 
 
@@ -316,6 +373,8 @@ def extract(binary, out_dir):
     # check is ever relaxed) leaves entry_rec empty; the legacy loop below then
     # matches no module and refuses to claim success, which is the diagnosis
     # that state needs - not an IndexError here.
+    if len(entry_rec) == MODULE_RECORD_SIZE:
+        refuse_compiled(payload, table, count, entry_point_id)
     if len(entry_rec) == MODULE_RECORD_SIZE and entry_rec[50] == FORMAT_ESM:
         extract_tree(payload, table, count, entry_point_id, out_dir)
         return
