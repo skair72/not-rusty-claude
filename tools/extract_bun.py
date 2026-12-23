@@ -32,7 +32,7 @@ byte (record offset 50), never by counting modules or matching names:
               rewire. Nothing is inlined, so nothing may be dropped.
 
 A third kind is REFUSED. From 2.1.339 every platform's binary is compiled ahead
-of time (docs/findings.md section 15): the module table is still there, but
+of time (docs/findings.md section 16): the module table is still there, but
 every JavaScript module in it is 0 bytes long and the program is machine code
 for the Bun inside the binary. There is no source to extract.
 
@@ -118,7 +118,7 @@ PE_MAGIC = b"MZ"
 
 
 # The newest release whose binaries still carry JavaScript source, probed on all
-# eight platforms 2026-12-23 (docs/findings.md section 15). 2.1.338 was never
+# eight platforms 2026-12-23 (docs/findings.md section 16). 2.1.338 was never
 # published; 2.1.339 is the first compiled one. Makefile's default `make binary`
 # version is the same number, and tests/test_makefile.py keeps them equal.
 LAST_SOURCE_VERSION = "2.1.337"
