@@ -1,6 +1,6 @@
 """Bun.ant.CellSegmenter: the JS port against the native class's recorded answers.
 
-Claude Code 2.1.280's Ink renderer cannot draw a cell without
+Claude Code's Ink renderer (2.1.271 on) cannot draw a cell without
 Bun.ant.CellSegmenter, a native class of Anthropic's private Bun
 (docs/findings.md 14). scripts/bun-ant-cell-segmenter.mjs is a JavaScript port
 of it, characterised and fuzzed against the real class: the native binary
@@ -8,10 +8,11 @@ honours BUN_OPTIONS=--preload, so tests/cell_segmenter_oracle.cjs can run inside
 it.
 
 tests/data/cell_segmenter_golden.json.gz records what the native class
-answered on 2026-09-22 for 4,204 cases - each case verbatim, each answer as a
-sha256 prefix: 3,904 hand-built by the characterisation (grapheme and width
+answered on 2026-12-23 (2.1.337) for 4,586 cases - each case verbatim, each
+answer as a sha256 prefix: 3,904 hand-built by the characterisation (grapheme and width
 rules, SGR and OSC 8 parsing, bidi reordering, paint and setCell against
-pre-filled screens, capacity overflow) and 300 generated ones. The generated
+pre-filled screens, capacity overflow), 300 generated ones, and 382 for what
+changed between 2.1.280 and 2.1.337 (icu79:*, docs/findings.md 16). The generated
 ones are stored rather than regenerated: tests/cell_segmenter_fuzz.cjs keeps
 growing new families, and a record that depended on it would drift with it
 (it did, once - 586 "mismatches" that were the generator's). Here the port
@@ -34,7 +35,7 @@ GOLDEN = os.path.join(TESTS, "data", "cell_segmenter_golden.json.gz")
 def test_the_port_answers_every_recorded_case_as_the_native_class_did(bun_bin, tmp_path):
     golden = json.loads(gzip.decompress(open(GOLDEN, "rb").read()))
     cases = golden["cases"]
-    assert len(cases) == len(golden["sha256_24"]) == 4204
+    assert len(cases) == len(golden["sha256_24"]) == 4586
 
     case_file, out_file = tmp_path / "cases.json", tmp_path / "port.jsonl"
     case_file.write_text(json.dumps(cases))

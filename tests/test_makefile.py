@@ -558,3 +558,29 @@ def test_node_run_puts_the_resolved_node_modules_on_node_path(tmp_path):
 
     assert proc.returncode == 0, proc.stdout + proc.stderr
     assert "NODE_PATH=%s" % mods in proc.stdout, proc.stdout
+
+
+@requires_make
+def test_the_default_version_is_the_newest_one_with_javascript(extract_bun):
+    """2.1.339+ has none, in any channel. The Makefile downloads the version the
+    extractor's refusal tells people to use."""
+    want = re.search(r"^LAST_SOURCE_VERSION := (\S+)$", _text(), re.M).group(1)
+    assert want == extract_bun.LAST_SOURCE_VERSION
+    assert "(default: %s," % want in _make("help").stdout
+
+
+@requires_make
+@pytest.mark.parametrize("version", ["2.1.339", "2.2.0", "3.0.0"])
+def test_a_compiled_version_is_refused_before_anything_is_downloaded(tmp_path, version):
+    r = _make("binary", "VERSION=" + version, "PLATFORM=linux-x64",
+              "RELEASES=http://127.0.0.1:9", "CACHE_DIR=%s" % (tmp_path / "cache"))
+    assert r.returncode != 0 and "no JavaScript to run" in r.stderr, r.stderr
+    assert not (tmp_path / "cache").exists()
+
+
+@requires_make
+def test_an_older_version_is_still_fetched(tmp_path):
+    """The refusal is a comparison of numbers, not of strings: 2.1.99 < 2.1.337."""
+    r = _make("binary", "VERSION=2.1.99", "PLATFORM=linux-x64",
+              "RELEASES=http://127.0.0.1:9", "CACHE_DIR=%s" % (tmp_path / "cache"))
+    assert "==> version 2.1.99" in r.stdout and "no JavaScript" not in r.stderr

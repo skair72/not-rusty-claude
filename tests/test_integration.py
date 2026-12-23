@@ -184,6 +184,17 @@ MEASURED_ESM = {
                 "prefix_constants": 1,
                 # the embedded-search gate, rewritten 2026-09-23 (findings §10)
                 "search_gate": 1, "search_gate_module": "chunk-1xqpf2j8.js"},
+    # Measured 2026-12-23, linux-x64 (docs/findings.md 16).
+    "2.1.337": {"modules": 4486, "js": 4233, "text": 108, "copied": 145,
+                "specifier": 596009, "expression": 591, "text_refs": 108,
+                "prefix_constants": 1, "templates": 1, "self_spawns": 2,
+                "context_globals": 1, "mod_sandboxes": 2, "tick_waits": 1,
+                # Each of these was read and runs only Claude's own code. A
+                # different number means reading them again: on stock Bun such
+                # a context lets whatever runs in it reach the host (16).
+                "literal_contexts": 4,
+                "builtin_hooks": 1, "models_added": 1,
+                "search_gate": 1, "search_gate_module": "chunk-bdv2j0gp.js"},
 }
 
 
@@ -224,6 +235,21 @@ def test_real_esm_tree_rewires_cleanly_and_counts_have_not_drifted(
         raise AssertionError(
             "no measurement recorded for code-split Claude %s; invariants passed. "
             "Record it in MEASURED_ESM once the harness is green: %s"
-            % (version, {k: totals[k] for k in MEASURED_ESM["2.1.280"]}))
+            % (version, {k: totals[k] for k in MEASURED_ESM["2.1.337"]}))
     drifted = {k: (v, totals[k]) for k, v in MEASURED_ESM[version].items() if totals[k] != v}
     assert not drifted, "Claude %s changed shape (expected, measured): %s" % (version, drifted)
+
+
+def test_real_esm_macho_tree_rewires_cleanly(extract_bun, postprocess, real_esm_macho_binary,
+                                             tmp_path):
+    """The macOS build is its own graph: other chunk names, one more self-spawn
+    (the computer-use server). Every rewrite has to find its place there too."""
+    out = tmp_path / "x"
+    extract_bun.extract(real_esm_macho_binary, str(out))
+    totals, errors = postprocess.transform_tree(str(out))
+    assert errors == [] and totals["leftovers"] == [] and totals["ungiven_spawns"] == []
+    if _tree_version(out) == "2.1.337":     # measured 2026-12-23, darwin-arm64
+        want = {"modules": 4508, "js": 4254, "text": 108, "copied": 146, "templates": 1,
+                "self_spawns": 3, "context_globals": 1, "mod_sandboxes": 2, "literal_contexts": 4,
+                "tick_waits": 1, "builtin_hooks": 1, "models_added": 1, "search_gate": 1}
+        assert {k: totals[k] for k in want} == want

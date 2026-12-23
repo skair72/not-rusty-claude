@@ -45,6 +45,20 @@ between here and there is the record of the legacy single-file builds.
 
 ---
 
+## Code-split ESM builds: Claude Code 2.1.337, the last with source
+
+Verified 2026-12-23 on linux-x64 2.1.337 under stock Bun 1.3.14 by `make
+harness`, which compares every scenario with the native binary (findings §16).
+
+| Capability | linux-x64 | darwin-arm64 |
+|---|---|---|
+| Extract, rewire, parse | ✅ 4,486 modules, 599,306 import records kept | 🔎 4,508 modules, 601,608 records |
+| Commands, agentic turns, text modules, TUI | ✅ equal to native, with the exceptions listed for 2.1.280 below | ✅ `mcp list` under **Linux** Bun; 🖥️ not run on a Mac |
+| Workflows and mods | ✅ same results as native; no script reaches the host | 🔎 same rewrites applied |
+| Built-in plugin hooks | ✅ the same four load as on native | 🔎 same rewrite applied |
+| Opus 5.6 | ✅ parameters and betas equal to native 2.1.354's, against the mock; ⚠️ never sent to Anthropic | 🔎 same rewrite applied |
+| 2.1.339 and later, any platform | ⛔ machine code, refused | ⛔ |
+
 ## Claude Code 2.1.280 (code-split)
 
 Verified 2026-09-22 on linux-x64 `/usr/bin/claude` 2.1.280 under stock Bun

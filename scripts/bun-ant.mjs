@@ -1,8 +1,9 @@
 // bun-ant.mjs - Bun.ant for a runtime that lacks it.
 //
-// Claude Code 2.1.280 is built with Anthropic's private Bun fork
+// Claude Code is built with Anthropic's private Bun fork
 // ("@anthropic-ai/bun-internal"), which adds a Bun.ant namespace. Stock Bun
-// has none. The bundle touches five members (docs/findings.md 14):
+// has none. These are the members the 2.1.337 bundle cannot do without, or
+// reports an error without (docs/findings.md 14 and 16):
 //
 //   CellSegmenter        Ink's text -> screen-cell engine. HARD requirement:
 //                        without it nothing renders, and even a non-interactive
@@ -14,11 +15,16 @@
 //   setDumpable(bool)    prctl(PR_SET_DUMPABLE); the call site catches.
 //   memoryPressureLevel  macOS only; the call site catches.
 //
+// The bundle probes for the other members it uses and has a path without them:
+// posixFsAt, withThreadWorkingDirectory, loginTty, ttyName, isVmContextGlobal,
+// the crash-report switches and the windows* family. They are left absent, so
+// that it takes that path, rather than imitated.
+//
 // postprocess.py copies this file next to the artifact's entry, which imports
 // it before any of Claude's modules evaluate. It never replaces a Bun.ant that
 // already exists, so under the real bun-internal it is inert.
 //
-// Every behaviour below was measured against the native 2.1.280 runtime (the
+// Every behaviour below was measured against the native 2.1.337 runtime (the
 // binary honours BUN_OPTIONS=--preload, so a probe can run inside it); see
 // docs/findings.md 14 and tests/test_bun_ant.py.
 
@@ -59,26 +65,26 @@ function loadLibc() {
   return libc;
 }
 
-// The native members coerce their argument the way ToNumber does, measured
-// with a real peer process on the other end of the socket: "12", 12.7, [12]
-// and {valueOf(){return 12}} all mean fd 12; undefined, null, NaN and "12x"
-// mean fd 0; true means fd 1; a negative integer, Infinity or anything above
-// 2^31-1 answers null. (A BigInt answers something unrelated natively; nothing
-// in Claude passes one - its callers pass socket._handle.fd - so it is not
-// imitated.)
+// Since bun-internal 1.4.6 the native members take a number and nothing else,
+// with this error (measured on 2.1.337). NaN means fd 0, a fraction is cut off,
+// and a negative number, Infinity or anything above 2^31-1 answers null.
+function argTypeError(message) {
+  const e = new TypeError(message);
+  e.code = "ERR_INVALID_ARG_TYPE";
+  return e;
+}
 function toFd(v) {
-  let x = Number(v);
-  if (Number.isNaN(x)) x = 0;
-  x = Math.trunc(x);
+  if (typeof v !== "number") throw argTypeError("fd must be a number");
+  const x = Number.isNaN(v) ? 0 : Math.trunc(v);
   return x >= 0 && x <= 0x7fffffff ? x : -1;
 }
 
 // struct ucred { pid_t pid; uid_t uid; gid_t gid; } - or null when the fd is
 // not a connected unix socket, which is what the native member returns there.
 function peerCred(v) {
+  const fd = toFd(v);
   const c = loadLibc();
   if (!c) return null;
-  const fd = toFd(v);
   if (fd < 0) return null;
   const cred = new Int32Array(3);
   const len = new Uint32Array([12]);
@@ -98,6 +104,7 @@ function getPeerUid(fd) {
 }
 
 function setDumpable(dumpable) {
+  if (typeof dumpable !== "boolean") throw argTypeError("dumpable must be a boolean");
   const c = loadLibc();
   if (!c) {
     // Throwing, not returning false: the call site reports a throw as

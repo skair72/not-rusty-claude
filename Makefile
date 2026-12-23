@@ -66,11 +66,14 @@ CACHE_DIR ?= $(HOME)/.cache/not-rusty-claude
 
 RELEASES := https://downloads.claude.ai/claude-code-releases
 
-# Measured 2026-08-24: $(RELEASES)/latest -> 2.1.241 and $(RELEASES)/stable ->
-# 2.1.231. They are different versions, so the channel is a real choice:
-#   make binary CHANNEL=latest
-#   make binary VERSION=2.1.231
-CHANNEL ?= stable
+# The newest release that can be built. From 2.1.339 on every channel ships
+# machine code with no JavaScript in it (docs/findings.md 16; 2.1.338 was never
+# published), so neither `stable` nor `latest` is of any use here and the default
+# is a version, not a channel. tools/extract_bun.py names the same one.
+#   make binary VERSION=2.1.280
+#   make binary CHANNEL=stable      refused before the download while it is newer
+LAST_SOURCE_VERSION := 2.1.337
+CHANNEL ?=
 VERSION ?=
 
 UNAME_S := $(shell uname -s)
@@ -199,8 +202,8 @@ help:
 	  '' \
 	  'Variables (make VAR=value):' \
 	  '  PLATFORM=$(PLATFORM)' \
-	  '  CHANNEL=$(CHANNEL)          stable | latest' \
-	  '  VERSION=            exact version, overrides CHANNEL' \
+	  '  VERSION=            exact version (default: $(LAST_SOURCE_VERSION), the newest with JavaScript)' \
+	  '  CHANNEL=            stable | latest, if it is not newer than that' \
 	  '  BUN_BIN=$(BUN_BIN)' \
 	  '  CACHE_DIR=$(CACHE_DIR)' \
 	  '  OUT_DIR=$(OUT_DIR)' \
@@ -341,12 +344,15 @@ binary:
 	  echo 'error: PLATFORM=$(PLATFORM) is a Windows build; tools/extract_bun.py refuses PE input ("not supported"), so this pipeline has nothing to do with it.' >&2; exit 1;; \
 	esac; \
 	ver='$(VERSION)'; \
+	if [ -z "$$ver" ] && [ -z '$(CHANNEL)' ]; then ver='$(LAST_SOURCE_VERSION)'; fi; \
 	if [ -z "$$ver" ]; then \
 	  echo '==> resolving $(CHANNEL)'; \
 	  ver="$$(curl -fsS '$(RELEASES)/$(CHANNEL)' | tr -d '[:space:]')"; \
 	fi; \
 	python3 -c 'import re,sys; sys.exit(0 if re.match(r"^[0-9]+\.[0-9]+\.[0-9]+", sys.argv[1]) else 1)' "$$ver" \
 	  || { echo "error: '$$ver' is not a version - is the endpoint reachable from here?" >&2; exit 1; }; \
+	python3 -c 'import re,sys; v=lambda s: [int(x) for x in re.findall(r"[0-9]+", s)[:3]]; sys.exit(v(sys.argv[1]) > v(sys.argv[2]))' "$$ver" '$(LAST_SOURCE_VERSION)' \
+	  || { echo "error: Claude Code $$ver is compiled to machine code and contains no JavaScript to run. The newest version that does is $(LAST_SOURCE_VERSION): make binary" >&2; exit 1; }; \
 	echo "==> version $$ver ($(PLATFORM))"; \
 	mkdir -p '$(CACHE_DIR)'; \
 	man="$$(curl -fsS "$(RELEASES)/$$ver/manifest.json")"; \

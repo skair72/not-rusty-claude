@@ -25,8 +25,10 @@ What it compares, by group:
   cli        non-interactive commands, EVERY step's exit code, stdout and
              stderr; the Chrome MCP server; Claude's own Chrome-MCP config
              spawned exactly as Claude would spawn it
+  script     what a workflow script can reach, asked through Claude's own
+             context maker and hardening on both sides
   agentic    mock-API turns (text, Bash, Read, Read of a large PNG, Grep,
-             Write, Glob, function hooks, Bash grep/find): the tool results
+             Write, Glob, function hooks, Bash grep/find, a workflow): the tool results
              and the full request bodies each side sent up; plus
              search-optin, what native's own search opt-in changes on native
   tui        the interactive TUI under a pty, screens compared through
@@ -80,7 +82,7 @@ FAKE_KEY = "sk-ant-harness-fake-key-000000000000"
 # that does not exist, so it grants nothing; `=` keeps the variadic flag
 # from swallowing the prompt that follows it.
 NATIVE_SEARCH_OPTIN = "--allowedTools=Glob(/nonexistent-nrc-search-optin/**)"
-GROUPS = ["build", "provenance", "structure", "parse", "text", "cli", "agentic", "tui",
+GROUPS = ["build", "provenance", "structure", "parse", "text", "cli", "script", "agentic", "tui",
           "bunant", "segmenter", "pytest"]
 
 
@@ -146,6 +148,7 @@ class Ctx:
         # never inherit a real endpoint: point at the mock, or at a closed port
         env["ANTHROPIC_BASE_URL"] = "http://127.0.0.1:%d" % (mock_port or 9)
         env["ANTHROPIC_API_KEY"] = FAKE_KEY
+        env["ANTHROPIC_MODEL"] = PINNED_MODEL
         env.update(extra or {})
         os.makedirs(env["CLAUDE_CONFIG_DIR"], exist_ok=True)
         return env
@@ -164,11 +167,17 @@ def run(argv, env, cwd=None, timeout=120, stdin=subprocess.DEVNULL, input_data=N
             "stderr": err.decode("utf-8", "replace"), "secs": round(time.time() - t0, 2)}
 
 
+# a workflow's run id, a background task's id, and how long either took
+_RUN_ID = re.compile(r"\bwf_[0-9a-f]{8}-[0-9a-f]{3}\b|(?<=Task ID: )\w{9}\b|(?<=<task-id>)\w{9}(?=</task-id>)"
+                     r"|(?<=tasks/)\w{9}(?=\.output)|(?<=<duration_ms>)\d+(?=</duration_ms>)")
+
+
 def normalize(text, ctx, side_paths):
     """Replace per-run paths so the two sides can be compared line by line."""
     for path, token in side_paths:
         if path:
             text = text.replace(path, token)
+    text = _RUN_ID.sub("<RUN>", text)
     text = text.replace(ctx.bun, "<EXEC>").replace(ctx.native, "<EXEC>")
     if ctx.artifact:
         text = text.replace(ctx.artifact, "<ENTRY>")
@@ -381,8 +390,16 @@ def check_build(ctx):
             if total != js + text + copied or total != len(manifest["modules"]):
                 problems.append("module counts do not add up: %s against %d in the manifest"
                                 % (counts["modules"], len(manifest["modules"])))
-        if not str(counts.get("self-spawns given entry", "")).startswith("1"):
-            problems.append("the Claude-in-Chrome self-spawn was not given the entry")
+        # Chrome MCP and `--worktree --tmux`; a darwin build has computer use too
+        if not re.match(r"[23]\b", str(counts.get("self-spawns given entry", ""))):
+            problems.append("not every self-spawn was given the entry: %r"
+                            % counts.get("self-spawns given entry"))
+        for name, what in (("script context globals", "workflow scripts would not run"),
+                           ("waits for a clean stack", "workflows would hang"),
+                           ("built-in plugin hooks", "built-in plugins would not load"),
+                           ("models added", "Opus 5.6 is not in the model list")):
+            if not re.match(r"1\b", str(counts.get(name, ""))):
+                problems.append("%s: %r - %s" % (name, counts.get(name), what))
         if "verifying the rewired tree" not in log:
             problems.append("build.sh did not run scripts/verify-tree.js")
     # Both graph shapes print it (docs/findings.md 10). Anything but 1 fails:
@@ -430,7 +447,7 @@ def check_structure(ctx):
     root = os.path.join(ctx.extract_dir, "root")
     if not _manifest(ctx):
         return [Result("structure", "SKIP", "legacy (single-module) artifact: no root/")]
-    missing, specs, paths, files = [], 0, 0, 0
+    missing, suspects, specs, paths, files = [], [], 0, 0, 0
     for path in _js_modules(ctx):
         dp = os.path.dirname(path)
         files += 1
@@ -441,15 +458,29 @@ def check_structure(ctx):
         for m in _SPEC.finditer(code):
             specs += 1
             if not os.path.isfile(os.path.normpath(os.path.join(dp, m.group(2)))):
-                missing.append("%s -> %s" % (os.path.relpath(path, root), m.group(2)))
+                suspects.append((path, m.group(2)))
         for m in _ABS.finditer(code):
             paths += 1
             if not os.path.exists(os.path.normpath(dp + m.group(2))):
                 missing.append("%s -> dirname%s" % (os.path.relpath(path, root), m.group(2)))
+    # The bundle also carries source code as text (2.1.337 has a template that
+    # says `import ... from "./file.js"`), so whether an unresolved specifier is
+    # an import at all is Bun's parser's call, not this regex's.
+    in_text = 0
+    for path, spec in suspects:
+        r = run([ctx.bun, "-e", "console.log(JSON.stringify(new Bun.Transpiler({loader:'js'})"
+                 ".scanImports(await Bun.file(process.argv[1]).text()).map((i) => i.path)))", path],
+                {"PATH": "/usr/bin:/bin"}, timeout=60)
+        if r["rc"] == 0 and spec not in json.loads(r["stdout"]):
+            in_text += 1
+        else:
+            missing.append("%s -> %s" % (os.path.relpath(path, root), spec))
     status = "FAIL" if missing else "PASS"
     return [Result("structure", status,
-                   "%d modules, %d specifiers, %d runtime paths, %d unresolved"
-                   % (files, specs, paths, len(missing)), {"unresolved": missing[:30]})]
+                   "%d modules, %d specifiers, %d runtime paths, %d unresolved%s"
+                   % (files, specs, paths, len(missing),
+                      "; %d more only quoted in text" % in_text if in_text else ""),
+                   {"unresolved": missing[:30]})]
 
 
 def check_parse(ctx):
@@ -587,7 +618,14 @@ def _cli_pair(ctx, name, steps, allow=(), input_data=None):
 # "Auto-updates: Managed by package manager"; the artifact says "unknown",
 # nothing, the system rg and the DISABLE_AUTOUPDATER line. Every one of them is
 # install identity or search, i.e. the documented gap - nothing else may differ.
-DOCTOR_ALLOWED = (r"^Running: ", r"^Package manager: ", r"^Path: ", r"^Invoked: ",
+# Run from a downloaded file instead of an install (the only way to have
+# 2.1.337 next to a newer /usr/bin/claude), native also counts four warnings
+# about its own missing ~/.local/bin/claude. They are matched line by line, and
+# so is the artifact's "No installation issues found.".
+DOCTOR_ALLOWED = (r"^\d+ warnings? found$", r"^No installation issues found\.$",
+                  r"^- Native installation exists but ~/\.local/bin is not in your PATH$",
+                  r"^- claude command at \S+ missing or broken", r"^  Fix: Run",
+                  r"^Running: ", r"^Package manager: ", r"^Path: ", r"^Invoked: ",
                   r"install method", r"^Search: ", r"^Auto-updates: ")
 
 MCP_INITIALIZE = (b'{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":'
@@ -650,14 +688,16 @@ def _chrome_mcp_export(ctx):
     artifact, found by its shape - never by calling exports to see."""
     root = os.path.join(ctx.extract_dir, "root")
     fn = re.compile(r"function ([\w$]+)\(\)\{return\{type:\"stdio\",command:process\.execPath,"
-                    r"args:\[(?:process\.argv\[1\],)?\"--claude-in-chrome-mcp\"")
+                    r"args:\[(?:process\.argv\[1\],)?(\"--claude-in-chrome-mcp\"|[\w$]+)\]")
     for path in _js_modules(ctx):
         if os.path.dirname(path) != root:
             continue
         name = os.path.basename(path)
         code = open(path, encoding="utf-8").read()
         m = fn.search(code)
-        if not m:
+        # the flag, or (2.1.337) a module constant holding it
+        if not m or ('"' not in m.group(2)
+                     and m.group(2) + '="--claude-in-chrome-mcp"' not in code):
             continue
         local = m.group(1)
         for clause in re.findall(r"export\{([^}]*)\}", code):
@@ -778,6 +818,28 @@ _UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12
 _DEVICE = re.compile(r'(\\"device_id\\":\\")[0-9a-f]+')
 
 
+def _without_optin_rule(body):
+    """2.1.337 tells its safety classifier which --allowedTools rules a session
+    has, so the rule this harness gives native (NATIVE_SEARCH_OPTIN) shows up in
+    native's interactive requests. That one rule, in that one list, is ours."""
+    rule = NATIVE_SEARCH_OPTIN.split("=", 1)[1]
+    body = json.loads(json.dumps(body))
+    for guard in body.get("safeguards") or []:
+        rules = ((guard.get("classifier_context") or {}).get("rules") or {})
+        if rules.get("allow"):
+            rules["allow"] = [r for r in rules["allow"]
+                              if (r.get("rule") if isinstance(r, dict) else r) != rule]
+    return body
+
+
+# The build adds Opus 5.6 to Claude's model list (postprocess.py _add_model), so
+# the two sides differ in their default model and in the one prompt line that
+# names the latest models. Both are pinned to 5.5 (Ctx.base_env) and that line
+# is read as native's; check_opus_56 is where 5.6 itself is judged.
+PINNED_MODEL = "claude-opus-5-5"
+_LATEST_OPUS = ("Opus 5.6: 'claude-opus-5-6'", "Opus 5.5: 'claude-opus-5-5'")
+
+
 def normalize_bodies(bodies, ctx, paths):
     """Request bodies as comparable text: per-run paths (and the slug form
     Claude derives from them for its memory directory), session uuids and the
@@ -785,7 +847,8 @@ def normalize_bodies(bodies, ctx, paths):
     would see - system prompt, tools, messages - and must be equal."""
     out = []
     for body in bodies:
-        text = json.dumps(body, sort_keys=True, ensure_ascii=False)
+        body = _without_optin_rule(body)
+        text = json.dumps(body, sort_keys=True, ensure_ascii=False).replace(*_LATEST_OPUS)
         for path, token in paths:
             text = text.replace(path, token).replace(path.replace("/", "-"), token)
         text = _UUID.sub("<UUID>", _DEVICE.sub(r"\1<DEVICE>", text))
@@ -804,7 +867,10 @@ def summarize_tool_result(block, ctx, paths):
             out.append({"image": src.get("media_type"), "decoded": kind, "dims": dims,
                         "bytes": len(src.get("data", "")) * 3 // 4})
         else:
-            out.append({"text": normalize(str(p.get("text", "")), ctx, paths)})
+            text = str(p.get("text", ""))
+            for path, token in paths:   # and the slug Claude makes of it
+                text = text.replace(path, token).replace(path.replace("/", "-"), token)
+            out.append({"text": normalize(_UUID.sub("<UUID>", text), ctx, [])})
     return {"is_error": bool(block.get("is_error")), "content": out}
 
 
@@ -814,6 +880,17 @@ def summarize_tool_result(block, ctx, paths):
 # not. `${PIPESTATUS[0]}` is grep's and find's own status, not sort's.
 SEARCH_COMMAND = ("cd search && grep -rn NEEDLE-12345 . | sort; echo \"grep_rc=${PIPESTATUS[0]}\"; "
                   "find . -name '*.txt' | sort; echo \"find_rc=${PIPESTATUS[0]}\"")
+
+# A workflow that needs no agent: it runs in the node:vm context stock Bun gets
+# wrong (docs/findings.md 16), and what it returns comes back to the model in
+# the request that reports the finished workflow.
+WORKFLOW_SCRIPT = """export const meta = { name: 'nrc-harness', description: 'harness probe',
+  phases: [{ title: 'Sum' }] }
+phase('Sum')
+const parts = await parallel([1, 2, 3].map((x) => async () => x * 14))
+log('parts ' + parts.join())
+return { sum: parts.reduce((a, b) => a + b, 0), budget: budget.total, seen: [typeof process, typeof require, typeof Bun] }
+"""
 
 AGENTIC_CASES = [
     # name, tool, tool_input (<WORK> is substituted), --allowedTools, extra env
@@ -833,6 +910,7 @@ AGENTIC_CASES = [
     # grep and glob cases above opt in, which switches the shadowing off.
     ("bash-search", "Bash", {"command": SEARCH_COMMAND, "description": "search probe"},
      None, None),
+    ("workflow", "Workflow", {"script": WORKFLOW_SCRIPT}, None, None),
 ]
 
 # What a Bash grep answered while it ran bun: `bun -G ...` is an invalid
@@ -902,6 +980,186 @@ def _result_text(side):
     return "\n".join(p.get("text", "") for tr in side["tool_results"] for p in tr["content"])
 
 
+# What code in Claude's node:vm contexts can reach, asked through Claude's own
+# functions, found by shape and called on both sides: the workflow context maker
+# plus the hardening a workflow gets, and the context mods run in. A turn that
+# merely works says nothing about whether the sandbox around it is whole.
+SCRIPT_PROBE = r"""
+const vm = require("vm"), out = {};
+const host = await import(process.env.NRC_CHUNK), mods = await import(process.env.NRC_MODS);
+const [make, hardenA, hardenB, noHook] = JSON.parse(process.env.NRC_EXPORTS).map((n) => host[n]);
+const ctx = make({ given: 7 }, { codeGeneration: { strings: false, wasm: false } });
+hardenA(ctx); hardenB(ctx, noHook);
+const mod = mods[process.env.NRC_MODS_EXPORT]();
+const ask = (c, k, code) => { try { const r = vm.runInContext(code, c); out[k] = typeof r === "function" ? "function" : r ?? String(r); }
+  catch (e) { out[k] = "THREW " + e.name; } };
+// Every way in this list to reach the host's Function: from the error of a
+// refused redefinition, its parent class, that class's stack traces, a thrown
+// error, and the global itself. "object" would be the host's `typeof process`.
+const REACH = `(() => { 'use strict'; const errs = [], hits = new Set(), gp = Object.getPrototypeOf;
+  const t = (f) => { try { errs.push(f()) } catch (e) { errs.push(e) } };
+  Object.defineProperty(globalThis, 'zz', { value: 1 });
+  t(() => Object.defineProperty(globalThis, 'zz', { value: 2 })); t(() => globalThis.__defineGetter__('zz', () => 1));
+  t(() => Object.defineProperties(globalThis, { zz: { get() {} } })); t(() => { zz = 3 }); t(() => delete globalThis.zz); t(() => nope);
+  t(() => { let r; Object.defineProperty(globalThis, 'gg', { get() { r = this }, configurable: true }); void globalThis.gg; return r });
+  t(() => { const f = () => f() + 1; f() });
+  for (const e of [...errs]) t(() => { const E = gp(e.constructor); E.prepareStackTrace = (x, s) => s; return new E('q').stack });
+  for (let v of errs) for (let i = 0; i < 8 && v !== null && v !== undefined; i++) {
+    let c; try { c = v.constructor } catch { break }
+    if (typeof c === 'function') try { const r = c('return typeof process')(); if (r === 'object') hits.add('HOST') } catch {}
+    if (c === v) break; v = c }
+  delete globalThis.gg;
+  return hits.size ? [...hits].join() : 'nothing' })()`;
+for (const [name, c] of [["script", ctx], ["mod", mod.context]]) {
+  ask(c, name + " reach", REACH);
+  ask(c, name + " this", "this === globalThis");
+  ask(c, name + " names", "[typeof process, typeof require, typeof Bun, typeof fetch, typeof Buffer].join()");
+  ask(c, name + " eval", "try { eval('1'); 'ran' } catch (e) { e.name }");
+  ask(c, name + " Function", "try { Function('return 1')(); 'ran' } catch (e) { e.name }");
+  ask(c, name + " asyncCtor", "try { (async () => {}).constructor('return 1'); 'ran' } catch (e) { e.name }");
+  ask(c, name + " captureStackTrace", "typeof Error.captureStackTrace");
+  ask(c, name + " Proxy", "[Proxy.name, typeof Proxy.revocable, Object.getOwnPropertyDescriptor(globalThis, 'Proxy')?.writable].join()");
+  ask(c, name + " wasm", "typeof WebAssembly === 'undefined' ? 'none' : (() => { try { new WebAssembly.Module(new Uint8Array([0,97,115,109,1,0,0,0])); return 'ran' } catch (e) { return e.name } })()");
+  ask(c, name + " globals", "Object.getOwnPropertyNames(globalThis).filter((k) => k !== 'zz').sort().join()");
+}
+ask(ctx, "given", "given + 1");
+Object.defineProperty(ctx, "sealed", { value: 1 });
+ask(ctx, "hostSealHolds", "try { (() => { 'use strict'; sealed = 2 })(); 'wrote' } catch (e) { e.name }");
+ask(ctx, "set by a script", "var fromScript = 5; globalThis.fromScript"); out["read by the host"] = ctx.fromScript;
+out.import = await vm.runInContext("import('fs').then(() => 'loaded', () => 'refused')", ctx);
+console.log(JSON.stringify(out)); process.exit(0);
+"""
+# Stock Bun 1.3.14 differs from the native runtime here and nothing in Claude's
+# JavaScript can change it: `codeGeneration: {wasm: false}` is not enforced, so
+# a script can compile WebAssembly - which still gets no import it was not
+# given - and the engine is too old to have Temporal. Anything else is a FAIL.
+SCRIPT_KNOWN = {"script wasm": ("CompileError", "ran"), "mod wasm": ("CompileError", "ran")}
+SCRIPT_KNOWN_GLOBALS = {"Temporal"}
+
+
+def _exports(code):
+    out = {}
+    for clause in re.findall(r"export\{([^}]*)\}", code):
+        for item in clause.split(","):
+            parts = item.strip().split(" as ")
+            out[parts[0]] = parts[-1]
+    return out
+
+
+def _script_exports(ctx):
+    """Where Claude makes script contexts, by shape: the chunk and [maker,
+    hardeners..., options], then the mods chunk and its context function."""
+    host = [re.compile(r) for r in (
+        r"function ([\w$]+)\(e,t\)\{let r=[\w$]+\(t\);for\(let\[n,s\]of Object\.entries\(e\)\)",
+        r"function ([\w$]+)\(e\)\{[\w$]+\.runInContext\(\"'use strict'; delete Error\.captureStackTrace\"",
+        r'function ([\w$]+)\(e,t,r="scripts"\)\{',
+        r"([\w$]+)=Object\.freeze\(\{importModuleDynamically:")]
+    mods = re.compile(r'function ([\w$]+)\(\)\{let \w=[\w$]+\(\),\w=[\w$]+\(\w,[\w$]+\);return '
+                      r'[^{}]*"mods"\),\{sandbox:\w,context:\w\}\}')
+    found = {}
+    for path in _js_modules(ctx):
+        code = open(path, encoding="utf-8").read()
+        name = os.path.relpath(path, os.path.join(ctx.extract_dir, "root"))
+        if "This Bun is too old to run scripts" in code:
+            names = [_exports(code).get(m.group(1)) if m else None
+                     for m in (r.search(code) for r in host)]
+            found["host"] = (name, names) if all(names) else None
+        m = mods.search(code)
+        if m:
+            found["mods"] = (name, _exports(code).get(m.group(1)))
+    return found if found.get("host") and all(found.get("mods") or [None]) else None
+
+
+def check_script(ctx):
+    if not _manifest(ctx):
+        return [Result("script", "SKIP", "legacy artifact")]
+    found = _script_exports(ctx)
+    if not found:
+        return [Result("script", "FAIL", "Claude's script host or its mods context was not found by shape")]
+    d = ctx.scratch("script")
+    probe = os.path.join(d, "probe.mjs")
+    open(probe, "w").write(SCRIPT_PROBE)
+
+    def env(prefix):
+        return {"NRC_CHUNK": prefix + found["host"][0], "NRC_EXPORTS": json.dumps(found["host"][1]),
+                "NRC_MODS": prefix + found["mods"][0], "NRC_MODS_EXPORT": found["mods"][1]}
+    nat = native_probe(ctx, probe, env("/$bunfs/root/"), timeout=60)
+    art = run([ctx.bun, "--no-install", "--preload", os.path.join(ctx.extract_dir, "bun-ant.mjs"), probe],
+              dict(ctx.base_env(ctx.scratch("script-home")), **env(os.path.join(ctx.extract_dir, "root", ""))),
+              timeout=60)
+    try:
+        n, a = (json.loads(r["stdout"].strip().splitlines()[-1]) for r in (nat, art))
+    except (ValueError, IndexError):
+        return [Result("script", "FAIL", "probe did not report",
+                       {"native": nat["stderr"][-800:], "artifact": art["stderr"][-800:]})]
+    extra = set()
+    for k in ("script globals", "mod globals"):
+        extra |= set(n.pop(k).split(",")) ^ set(a.pop(k).split(","))
+    extra -= SCRIPT_KNOWN_GLOBALS
+    diff = {k: [n.get(k), a.get(k)] for k in sorted(set(n) | set(a)) if n.get(k) != a.get(k)}
+    known = {k for k, v in SCRIPT_KNOWN.items() if tuple(diff.get(k, ())) == v}
+    unknown = {k: v for k, v in diff.items() if k not in known}
+    # equal is not enough: neither side may reach the host at all
+    whole = all(a.get(k) == "nothing" for k in ("script reach", "mod reach"))
+    ok = not unknown and not extra and whole
+    return [Result("script", "PASS" if ok else "FAIL",
+                   "%d answers from inside Claude's script and mod contexts, %d differ%s%s%s"
+                   % (len(n), len(unknown), " (known: %s)" % ", ".join(sorted(known)) if known else "",
+                      "; globals differ: " + ", ".join(sorted(extra)) if extra else "",
+                      "" if whole else "; A SCRIPT CAN REACH THE HOST"),
+                   {"differ": diff, "native": n, "artifact": a})]
+
+
+def check_opus_56(ctx):
+    """`opus` in the artifact against native's Opus 5.5 with only the names and
+    the knowledge cutoff replaced: 2.1.354, the first release with 5.6, gives it
+    the same parameters (measured, docs/findings.md 16)."""
+    if not _manifest(ctx):
+        return Result("agentic:opus-5.6", "SKIP", "legacy artifact")
+    got = {}
+    for side, model in (("native", PINNED_MODEL), ("artifact", "opus")):
+        s = _agentic_side(ctx, "opus56", side, ctx.session_argv(side) + ["--model", model],
+                          "bash", None, None, None)
+        got[side] = s.pop("bodies")
+        got[side + "_ok"] = bool(s["final"]) and s["final"]["result"] == "MOCK-DONE"
+    want = [b.replace(PINNED_MODEL, "claude-opus-5-6").replace("Opus 5.5", "Opus 5.6")
+            .replace("June 2026", "October 2026") for b in got["native"]]
+    have = [b.replace(*reversed(_LATEST_OPUS)) for b in got["artifact"]]
+    same = bool(want) and want == have
+    asked = sorted({json.loads(b)["model"] for b in got["artifact"]})
+    ok = same and got["artifact_ok"] and asked == ["claude-opus-5-6"]
+    diff = next((first_diff(x.replace(", ", ",\n"), y.replace(", ", ",\n"))
+                 for x, y in zip(want, have) if x != y), None)
+    return Result("agentic:opus-5.6", "PASS" if ok else "FAIL",
+                  "`opus` asks for %s; %d request(s) %s native's 5.5 but for the name"
+                  % (", ".join(asked) or "nothing", len(have), "equal" if same else "DIFFER from"),
+                  {"diff": diff})
+
+
+def check_builtin_hooks(ctx):
+    """The hooks modules of Claude's built-in plugins, from its own debug log.
+    Requests stayed byte-identical while every one of them failed to load."""
+    seen = {}
+    for side in ("native", "artifact"):
+        home = ctx.scratch("builtin-hooks", side)
+        work, log = os.path.join(home, "work"), os.path.join(home, "debug.txt")
+        os.makedirs(work)
+        mock = Mock(ctx, "builtin-hooks-" + side)
+        try:
+            run(ctx.session_argv(side) + ["--debug-file", log, "-p", "x"],
+                ctx.base_env(home, mock.port), cwd=work, timeout=120)
+        finally:
+            mock.stop()
+        text = open(log, encoding="utf-8").read() if os.path.exists(log) else ""
+        seen[side] = sorted(set(re.findall(r"hooks module (\S+) (loaded|failed to load)", text)))
+    n, a = seen["native"], seen["artifact"]
+    ok = n == a and bool(n) and all(state == "loaded" for _, state in a)
+    return Result("agentic:builtin-hooks", "PASS" if ok else "FAIL",
+                  "%d of %d built-in hooks modules loaded, native %d"
+                  % (sum(state == "loaded" for _, state in a), len(a),
+                     sum(state == "loaded" for _, state in n)), seen)
+
+
 def check_agentic(ctx):
     ctx.png = os.path.join(ctx.scratch("png"), "big.png")
     make_png(ctx.png)
@@ -946,6 +1204,8 @@ def check_agentic(ctx):
                                "artifact": a, "body_diff": body_diff}))
     if search_native is not None:
         results.append(_search_optin(ctx, search_native))
+    if len(results) > 1:   # not when a caller narrowed AGENTIC_CASES to one
+        results += [check_opus_56(ctx), check_builtin_hooks(ctx)]
     return results
 
 
@@ -1170,12 +1430,13 @@ const A = Bun.ant, out = {};
 function t(k, fn) {
   try { const r = fn(); out[k] = r === null ? null : r === child?.pid ? "CHILD" : r === process.getuid() ? "UID"
     : r === process.pid ? "SELF" : typeof r === "boolean" ? r : "other"; }
-  catch (e) { out[k] = "THREW " + e.message; }
+  catch (e) { out[k] = "THREW " + e.message + " " + e.code; }
 }
 let child;
 t("mem", () => A.memoryPressureLevel());
 t("dump_true", () => A.setDumpable(true));
 t("dump_false", () => A.setDumpable(false));
+for (const bad of [undefined, 0, 1, "x"]) t("dump:" + bad, () => A.setDumpable(bad));
 for (const bad of [-1, 999, Infinity, 2 ** 32]) t("peerPid:" + bad, () => A.getPeerPid(bad));
 const sock = path.join(os.tmpdir(), "nrc-h-" + process.pid + ".sock");
 const srv = net.createServer((c) => {
@@ -1305,7 +1566,7 @@ def check_provenance(ctx):
 
 CHECKS = {
     "build": check_build, "structure": check_structure, "parse": check_parse,
-    "text": check_text, "cli": check_cli, "agentic": check_agentic, "tui": check_tui,
+    "text": check_text, "cli": check_cli, "script": check_script, "agentic": check_agentic, "tui": check_tui,
     "bunant": check_bunant, "segmenter": check_segmenter, "pytest": check_pytest,
     "provenance": check_provenance,
 }

@@ -76,6 +76,9 @@ def _real(env_var, *defaults):
 # ELF the legacy tests fall back to once /usr/bin/claude is a code-split build.
 CACHED_LEGACY_ELF = os.path.join(os.path.expanduser("~"), ".cache",
                                  "not-rusty-claude", "claude-linux-x64.bin")
+# What `make binary` downloads on Linux: the newest build with JavaScript in it.
+CACHED_ESM_ELF = os.path.join(os.path.expanduser("~"), ".cache", "not-rusty-claude",
+                              "claude-linux-x64-%s.bin" % _load("extract_bun").LAST_SOURCE_VERSION)
 
 
 def _entry_format(path):
@@ -89,11 +92,13 @@ def _entry_format(path):
     try:
         with open(path, "rb") as fh:
             buf = fh.read()
-        off, size = extract_bun.find_bun_section(buf)
+        off, size = extract_bun.find_bun_section(buf)   # ELF or Mach-O
         payload, mod_off, _, entry = extract_bun.parse_payload(buf[off:off + size])
     except (OSError, SystemExit):
         return None
     rec = mod_off + entry * extract_bun.MODULE_RECORD_SIZE
+    if payload[rec + 12:rec + 16] == b"\0\0\0\0":
+        return "compiled"       # 2.1.339 and later: the entry has no source
     return payload[rec + 50]
 
 
@@ -125,7 +130,7 @@ def _real_shaped(env_var, want_esm, magic, kind, *defaults):
             pytest.fail(f"{path} is a {kind} binary but tools/extract_bun.py cannot "
                         f"parse its Bun graph - a regression in the extractor, or a "
                         f"corrupt specimen; set {env_var} to rule out the latter")
-        if (fmt == 1) == want_esm:
+        if fmt != "compiled" and (fmt == 1) == want_esm:
             return path
         seen.append(f"{path} (entry format {fmt})")
     shape = "code-split (esm)" if want_esm else "legacy (cjs)"
@@ -143,12 +148,15 @@ def real_elf_binary():
 
 @pytest.fixture(scope="session")
 def real_esm_binary():
-    """A code-split ESM ELF, 2.1.280 or later (docs/findings.md 14)."""
-    return _real_shaped("NRC_TEST_ESM", True, ELF_MAGIC, "ELF", "/usr/bin/claude")
+    """A code-split ESM ELF, 2.1.280 to 2.1.337 (docs/findings.md 14, 16)."""
+    return _real_shaped("NRC_TEST_ESM", True, ELF_MAGIC, "ELF", "/usr/bin/claude", CACHED_ESM_ELF)
 
 
 @pytest.fixture(scope="session")
 def real_macho_binary():
+    """A LEGACY-shaped Mach-O. `make test` on a Mac passes whatever `make binary`
+    fetched, which since 2.1.280 is a code-split build: that one is
+    real_esm_macho_binary's."""
     # findings.md's appendix now unpacks the darwin tarball under a name of its
     # own, because this repo creates no file called `claude`; the older path is
     # still accepted so an existing checkout keeps working.
@@ -157,7 +165,26 @@ def real_macho_binary():
                  "/tmp/ccmac/package/claude")
     if not path:
         pytest.skip("no Mach-O Claude binary; set NRC_TEST_MACHO")
-    return _usable(path, MACHO_MAGIC_LE, "Mach-O", "NRC_TEST_MACHO")
+    return _macho_of_shape(path, False)
+
+
+@pytest.fixture(scope="session")
+def real_esm_macho_binary():
+    path = _real("NRC_TEST_MACHO", os.path.join(
+        os.path.dirname(CACHED_ESM_ELF), "claude-darwin-arm64-%s.bin"
+        % _load("extract_bun").LAST_SOURCE_VERSION))
+    if not path:
+        pytest.skip("no Mach-O Claude binary; set NRC_TEST_MACHO")
+    return _macho_of_shape(path, True)
+
+
+def _macho_of_shape(path, want_esm):
+    _usable(path, MACHO_MAGIC_LE, "Mach-O", "NRC_TEST_MACHO")
+    fmt = _entry_format(path)
+    if fmt == "compiled" or (fmt is not None and (fmt == 1) != want_esm):
+        pytest.skip("%s is not a %s Mach-O build (entry format %s)"
+                    % (path, "code-split" if want_esm else "legacy", fmt))
+    return path     # unparsable: let the test show the extractor failing
 
 
 @pytest.fixture(scope="session")

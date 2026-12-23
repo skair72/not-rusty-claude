@@ -20,6 +20,25 @@ loopback mock as its API.)
 
 ## Status — what works, and exactly how far that goes
 
+### The version to use: Claude Code 2.1.337, with Opus 5.6 ✅
+
+**2.1.337 (4 December 2026) is the newest Claude Code this project can run.**
+From 2.1.339 on, Anthropic ships machine code with no JavaScript in it, in every
+channel, so `stable` and `latest` cannot run on any external Bun.
+`make binary` downloads 2.1.337, and the pipeline refuses a compiled binary with
+an explanation.
+
+**Opus 5.6** came out later, in 2.1.354. The build adds it to Claude's model
+list, as the default and as `opus`. Its requests carry the same parameters that
+native 2.1.354 sends; the system prompt is the one 2.1.337 has for Opus 5.5.
+⚠️ Measured against a local mock only: Anthropic documents 2.1.354 as the
+minimum for 5.6, and its service can refuse an older version.
+
+`make harness` passes in full against native 2.1.337 on Linux, workflows and
+the sandbox around them included. The macOS build of 2.1.337 passes the same
+parser check and starts under Linux Bun; it has not been run on a Mac. Details:
+[`docs/findings.md`](docs/findings.md) §16.
+
 ### Claude Code 2.1.280: a new shape, verified against the native binary ✅
 
 From **2.1.280** Claude Code is no longer one CommonJS file. It is a
@@ -134,15 +153,13 @@ and the remaining work.
 ## Quickstart
 
 ```bash
-# 1. the last Zig-era Bun, unpacked (not installed, not on PATH)
-mkdir -p "$HOME/.bun-1.3.14"
-curl -fsSL -o /tmp/bun.zip \
-  https://github.com/oven-sh/bun/releases/download/bun-v1.3.14/bun-linux-x64.zip
-unzip -o -j /tmp/bun.zip 'bun-linux-x64/bun' -d "$HOME/.bun-1.3.14"
-chmod +x "$HOME/.bun-1.3.14/bun"
+# 1. the last Zig-era Bun, unpacked and verified (not on PATH)
+make setup
 
-# 2. extract + post-process (installs nothing, writes nothing to the binary)
-BUN_BIN="$HOME/.bun-1.3.14/bun" scripts/build.sh /usr/bin/claude
+# 2. Claude Code 2.1.337 for this platform, verified, then extracted and
+#    post-processed. An installed `claude` is of no use here once it is 2.1.339
+#    or newer. Nothing is installed.
+make binary build
 
 # 3. run it, by full path, with a scratch config dir.
 #    DISABLE_AUTOUPDATER=1 is NOT optional - without it this build can try to
@@ -423,39 +440,26 @@ run's, reconciled below rather than written out twice — the repo's convention
 being that **a measured figure is stated in one place, and appears elsewhere
 only as quoted command output labelled with the binary and date that produced
 it.** These counts *move*, in both directions, as test files are added and removed —
-which is exactly why. Every row was re-measured here on 2026-09-23
+which is exactly why. Every row was re-measured here on 2026-12-23
 by forcing it with the variables named beside it; `--collect-only` reports the
-same total, **404**, in all six configurations, because what the host has
-changes the skips, never the collection. "Binaries" are three now: a legacy
-(single-file) ELF, a code-split ELF (2.1.280+) and the Mach-O. The first row
-had all three - the cached 2.1.231 download, `/usr/bin/claude` 2.1.280 and
-`darwin-arm64` 2.1.239 - plus, for the Node tests, a legacy artifact built from
-the 2.1.231 download and named by `NRC_TEST_ARTIFACT`.
+same total, **443**, in all four configurations, because what the host has
+changes the skips, never the collection. The binaries are a legacy
+(single-file) ELF (the cached 2.1.231 download), a code-split ELF and a
+code-split Mach-O (both 2.1.337). The first two rows also had, for the Node
+tests, a legacy artifact built from the 2.1.231 download and named by
+`NRC_TEST_ARTIFACT`.
 
 | host has | result | how the row was forced |
 | --- | --- | --- |
-| all three binaries, Bun, Node 24 | **404 passed** | `NRC_TEST_NODE=…/node-v24.21.0-linux-x64/bin/node` (this host's own `node` is 22.23.2) |
-| …no Mach-O | 399 passed, 5 skipped | `NRC_TEST_MACHO=/nonexistent/macho` |
-| …no ELF | 396 passed, 8 skipped | `NRC_TEST_ELF=/nonexistent/elf NRC_TEST_ESM=/nonexistent/esm` |
-| …no binary at all | 391 passed, 13 skipped | all three of those variables at once |
-| …and no Bun | 280 passed, 124 skipped | …plus `BUN_BIN=/nonexistent/bun` and a `HOME` with no Bun under it |
-| none of them, Node 22 | 251 passed, 153 skipped | …and drop `NRC_TEST_NODE` — the command below |
-
-Every row adds up to 404, and the skips decompose — counted from each run's own
-`-rs` skip reasons, not inferred from the totals. **5** tests need the Mach-O
-binary, **6** a legacy ELF and **2** a code-split ELF, and the three sets are
-disjoint, which is why the fourth row skips exactly 13. Removing Bun while Node
-24 is still present skips a further **105**, and moving `HOME` takes
-`ws`+`undici` with it for another **6**: 13 + 105 + 6 = 124. Dropping to Node 22
-changes which check fires first, so the last row is not the previous one plus
-a constant. **63** tests skip for Node ≥ 24, of which **28** also want Bun and
-**6** also want `ws`+`undici`, leaving **29** that want only the newer Node; the
-other **77** Bun-wanting tests still skip for Bun. 13 + 63 + 77 = 153.
+| all three binaries, Bun, Node 24 | **438 passed, 5 skipped** | `NRC_TEST_NODE=…/node-v24.21.0-linux-x64/bin/node`; the 5 want a *legacy* Mach-O, which this host no longer has |
+| …no binary at all | 429 passed, 14 skipped | `NRC_TEST_ELF=/nonexistent/elf NRC_TEST_ESM=/nonexistent/esm NRC_TEST_MACHO=/nonexistent/macho` |
+| …and no Bun | 308 passed, 135 skipped | …plus `BUN_BIN=/nonexistent/bun` and a `HOME` with no Bun under it |
+| none of them, Node 22 | 279 passed, 164 skipped | …and drop `NRC_TEST_NODE` — the command below |
 
 **The Apple Silicon run is not reconcilable to this table, and should not be.**
 It reported **257 passed, 6 skipped, 0 failed, 263 collected** — a true
 measurement of the tree as it stood on 2026-08-24, whose test set is not
-today's. No arithmetic connects 263 to 404 and none is offered. What the Mac run
+today's. No arithmetic connects 263 to 443 and none is offered. What the Mac run
 established is in [§ macOS](#macos); its totals belong to the tree it ran on.
 
 The last two rows need care twice over. `BUN_BIN` is a *first* choice, not an

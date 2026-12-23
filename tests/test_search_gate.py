@@ -80,7 +80,22 @@ CALLS_231 = ('var UB_=new Set,jB_=new Set(["Glob","Grep"]);'
              'function vAt(){if(!HP()||!Hf())return UB_;return jB_}')
 DECOY_231 = 'function cSw(){return fn("true")}'
 
+# 2.1.337, chunk-bdv2j0gp.js @730470: a statement now sits between the guard and
+# the list, and the builder takes two more arguments. The gate is unchanged.
+GATE_337 = ('function UR(){if(!xe("true"))return!1;if(Avl())return!1;'
+            'return r.CLAUDE_CODE_ENTRYPOINT!=="local-agent"}')
+GEN_337 = ('function G4(){if(!UR())return null;let e=wtr();return["unalias find 2>/dev/null || true",'
+           '"unalias grep 2>/dev/null || true",l_("find","bfs",["-S","dfs","-regextype",'
+           '"findutils-default"],[],pM("find",e)),l_("grep","ugrep",["-G","--ignore-files",'
+           '"--hidden","-I"],["-*-filter*"],pM("grep",e))].join(`\\n`)}')
+CONSUMER_337 = ('function DM(e){let o=[],s=G4();if(s!==null)'
+                'o.push("# Shadow find/grep with embedded bfs/ugrep",s);return o}')
+CALLS_337 = ('var AF=new Set,Wp=new Set(["Glob","Grep"]);'
+             'function eV(){if(!UR()||!ea())return AF;return Wp}')
+
 SHAPES = {
+    "2.1.337": dict(gate=GATE_337, gen=GEN_337, consumer=CONSUMER_337, calls=CALLS_337,
+                    decoy=DECOY_280.replace("Me(", "xe("), name="UR", truthy='xe("true")'),
     "2.1.280": dict(gate=GATE_280, gen=GEN_280, consumer=CONSUMER_280, calls=CALLS_280,
                     decoy=DECOY_280, name="zb", truthy='Me("true")'),
     "2.1.231": dict(gate=GATE_231, gen=GEN_231, consumer=CONSUMER_231, calls=CALLS_231,
@@ -186,6 +201,10 @@ FATAL = {
     "declaration drifted": dict(gate=GATE_231.replace('fn("true")', "fn(!0)")),
     "guard calls another gate": dict(gen=GEN_231.replace("if(!HP())", "if(!HQ())")),
     "generator drifted": dict(gen=GEN_231.replace("return null;", "return null;let q=1;")),
+    # only a bare `let x=call();` is accepted between the guard and the list
+    # (2.1.337): anything that could itself decide the outcome is drift
+    "a second condition before the list": dict(
+        gen=GEN_231.replace("return null;", "return null;let q=Z();if(q)return q;")),
     "two generators": dict(decoy=GEN_231.replace("ytb", "ztb")),
     # the gate AND both original markers drift at once; the generator's calls
     # of the shadow-function builder still name ugrep and bfs

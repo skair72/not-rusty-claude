@@ -1607,7 +1607,8 @@ the import records the original had - same count, kinds, order and targets.
 On 2.1.280 that is 140,332 records over 1,975 modules, in about 5 s. `build.sh`
 runs it before a build is swapped in.
 
-**A latent gap: built-in plugin hooks.** Outside a standalone, a built-in
+**A latent gap: built-in plugin hooks** (no longer latent on 2.1.337, and
+closed: §16). Outside a standalone, a built-in
 plugin registers its hooks module as `{module, folder: import.meta.dir}`
 rather than a pre-scanned bundle. The loader then resolves
 `join(folder, "hooks/register.ts")` — a TypeScript source path from
@@ -1632,6 +1633,96 @@ changing module evaluation order. Separately, the shim would also need
 `Bun.sliceAnsi` (Ink's clipping path) and `Bun.Image` (Read of images).
 
 ---
+
+## 16. 2.1.337: the last code-split build with source, and what stock Bun lacks for it ✅
+
+Measured 2026-12-23. The design of record is
+[the 2026-12-23 spec](superpowers/specs/2026-12-23-last-source-release-design.md).
+
+**2.1.339 and later contain no JavaScript.** npm and the release endpoint agree
+on `latest` 2.1.357 and `stable` 2.1.352. In both, all four Linux builds keep
+the module table and empty every JavaScript module; the macOS and Windows
+builds replace the `__BUN,__bun` section with a compiled one. The changelog
+says so for 2.1.339 ("compiled ahead of time"). 2.1.338 was never published, so
+**2.1.337** (4 December 2026) is the newest version this project can run.
+
+| linux-x64 | 2.1.337 | 2.1.352 |
+|---|---|---|
+| JavaScript in the module graph | 76.5 MB, 92,150 `function` definitions | 0 bytes |
+| `function` definitions in the image's text section | – | 457, in snippets run through `node:vm` or shown as examples |
+| machine code | the runtime's | 165.0 MB more |
+
+The compiled image also holds 8.4 MB of dense data next to a table that counts
+to 101.6 million characters. It is not the source in compressed form: `xz`
+packs 2.1.337's JavaScript 5.1:1, and this would need 12.1:1. The Agent SDK
+0.3.357 and the editor extension 2.1.357 carry one and the same compiled file.
+Tools that work on these releases patch text or bytes inside Anthropic's
+executable and start that. `tools/extract_bun.py` refuses such a binary by name
+before it writes anything (it used to write 0-byte modules, and the pipeline
+called that a build), and `make binary` fetches 2.1.337 unless told otherwise.
+
+**The graph.** 4,486 modules on linux-x64 (4,233 js, 108 text, 145 copied) and
+4,508 on darwin-arm64, built on bun-internal **1.4.6** with ICU 79.1 and Unicode
+18. `BUN_OPTIONS=--preload` still works on 2.1.337, so the native runtime can be
+asked directly; it no longer does from 2.1.339 on.
+
+**What had to change for 2.1.337**, each found by comparing with native:
+
+1. *Script contexts.* Workflows and mods run in `node:vm` contexts. On stock Bun
+   `createContext(DONT_CONTEXTIFY)` returns a stand-in, which Claude refuses. A
+   context around an ordinary object behaves, except that a refused
+   redefinition of a global throws a `TypeError` from the realm that object was
+   made in: for a host object, `e.constructor.constructor` is the host's
+   `Function`, and the script is out of the sandbox. Claude's mods contexts are
+   made that way, so stock Bun left a hole there that native does not have.
+   `postprocess.py` (`_lock_contexts`) makes the object in a realm of its own,
+   without `Function` constructors or code generation and with Claude's own
+   hardening applied. Without that last step `Error.prepareStackTrace` in the
+   extra realm still led to the host. The result is judged by behaviour once
+   per process, and a runtime that fails gets Claude's own error.
+2. *The wait before a script runs.* Claude waits until
+   `processTicksAndRejections` is off the stack. On stock Bun, once anything has
+   used `process.nextTick`, every promise continuation runs on top of that
+   frame, so the wait never ended and every workflow hung without a message.
+3. *Built-in plugin hooks* - the gap §14 called latent. All 18 built-in plugins
+   with a hooks module looked for `hooks/register.ts` in a source tree no
+   release contains. Four are seated in a plain `-p` session (AGENTS.md support
+   among them), and none loaded, while the requests stayed byte-identical. The
+   build carries the packed form, and that is what they get now.
+4. *Self-spawns.* The Chrome server's flag moved to a constant, and `--worktree
+   --tmux` and (macOS) the computer-use server spawn Claude too.
+5. *`CellSegmenter`.* 112 code points changed bidi class in Unicode 18, brackets
+   and digits after U+2029 resolve from their own paragraph, and an SGR
+   sequence keeps 32 characters of its parameters. 4,586 recorded cases equal.
+6. *`getPeerPid`, `getPeerUid`, `setDumpable`* throw on an argument of the wrong
+   type instead of converting it.
+
+**Opus 5.6 is added by the build.** It came with 2.1.354. 2.1.337 sends
+`--model claude-opus-5-6` as asked, but as a model it does not know: 32,000
+output tokens instead of 128,000, effort `high` instead of `medium`, and no
+per-turn-control beta. `postprocess.py` (`_add_model`) adds the catalog entry,
+copied from 5.5 with 5.6's names and knowledge cutoff, and moves `opus` and the
+default to it. Against `scripts/mock-messages-api.mjs`, every request parameter
+and beta then equals what native 2.1.354 sends for 5.6. The system prompt is
+2.1.337's text for 5.5: 2.1.354 drops two passages for 5.6 (confirming
+hard-to-reverse actions, and building games) and adds a note that 5.6 was
+trained to be less capable in a few areas of AI development and should look
+documentation up there. Defaults on Bedrock, Vertex and the other clouds are
+untouched. **Whether Anthropic's service accepts 5.6 from 2.1.337 was not
+tested**: its documentation asks for 2.1.354 or later, and the API can refuse a
+version with `claude_code_version_too_old`.
+
+**Known gaps**, besides §10's:
+
+- Stock Bun ignores `codeGeneration: {wasm: false}`. Claude's hardening removes
+  `WebAssembly` from both kinds of context, so scripts do not reach it.
+- `Temporal` does not exist in scripts.
+- A script that freezes its own `globalThis` loses its built-ins. It harms only
+  itself.
+- The REPL tool's engine check tests for the leak in 1. It still sees an error
+  from another realm, so that tool refuses to run.
+- `Bun.FetchSession` and `Bun.diff` are missing. The first is used to post
+  analytics, which therefore fails; Claude checks for the second.
 
 ## Appendix: exact commands used ✅
 
