@@ -999,7 +999,7 @@ def _lock_contexts(codes):
     makes one around an object of its own. Returns (codes, counts, errors);
     codes maps the output path to the code. A graph without Claude's check has
     nothing to rewrite."""
-    counts = {"context_globals": 0, "mod_sandboxes": 0}
+    counts = {"context_globals": 0, "mod_sandboxes": 0, "literal_contexts": 0}
     homes = [out for out, code in codes.items() if CONTEXT_MARKER in code]
     if not homes:
         return codes, counts, []
@@ -1037,8 +1037,12 @@ def _lock_contexts(codes):
         named = re.compile(r"(let ([\w$]+)=)[\w$]+\(\)(,[\w$]+=%s\(\2,)" % re.escape(local))
         text, n = named.subn(r"\1%s()\3" % SANDBOX_NAME, text)
         calls = re.findall(r"(?<![\w$.])(?<!function )%s\(([^,)]*)" % re.escape(local), text)
-        known = sum(a in ("{__proto__:null}", "{}") or a.endswith(".constants.DONT_CONTEXTIFY")
-                    for a in calls)
+        # A literal is safe only because what runs in that context is Claude's
+        # own code, which its shape cannot show. So they are counted, and
+        # tests/test_integration.py pins how many were read (findings.md 16).
+        literal = sum(a in ("{__proto__:null}", "{}") for a in calls)
+        counts["literal_contexts"] += literal
+        known = literal + sum(a.endswith(".constants.DONT_CONTEXTIFY") for a in calls)
         if known + n != len(calls):
             errors.append("%s makes %d script context(s) in a shape _lock_contexts does not know, "
                           "and on stock Bun code in them could reach the host. %s"
@@ -1234,7 +1238,7 @@ def transform_tree(d):
     totals = {"modules": len(modules), "js": 0, "text": 0, "copied": 0,
               "specifier": 0, "expression": 0, "text_refs": 0,
               "prefix_constants": 0, "self_spawns": 0, "templates": 0,
-              "context_globals": 0, "mod_sandboxes": 0, "tick_waits": 0, "builtin_hooks": 0, "models_added": 0, "ungiven_spawns": [], "realm_entries": [],
+              "context_globals": 0, "mod_sandboxes": 0, "literal_contexts": 0, "tick_waits": 0, "builtin_hooks": 0, "models_added": 0, "ungiven_spawns": [], "realm_entries": [],
               "leftovers": [], "build_paths": set()}
 
     # Two modules must never land on one file: `cli` gains .js and a text
@@ -1442,7 +1446,8 @@ def main_tree(d):
         print(f"self-spawns given entry: {totals['self_spawns']}  "
               "(process.execPath is bun here, not claude)")
         print(f"script context globals : {totals['context_globals']}  "
-              f"(and {totals['mod_sandboxes']} mod sandbox(es), made in a locked realm)")
+              f"(and {totals['mod_sandboxes']} mod sandbox(es), made in a locked realm; "
+              f"{totals['literal_contexts']} more run only Claude's own code)")
         print(f"waits for a clean stack: {totals['tick_waits']}  "
               "(before a script runs; stock bun needs its own way there)")
         print(f"built-in plugin hooks  : {totals['builtin_hooks']}  "

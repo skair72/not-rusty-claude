@@ -189,6 +189,10 @@ MEASURED_ESM = {
                 "specifier": 596009, "expression": 591, "text_refs": 108,
                 "prefix_constants": 1, "templates": 1, "self_spawns": 2,
                 "context_globals": 1, "mod_sandboxes": 2, "tick_waits": 1,
+                # Each of these was read and runs only Claude's own code. A
+                # different number means reading them again: on stock Bun such
+                # a context lets whatever runs in it reach the host (16).
+                "literal_contexts": 4,
                 "builtin_hooks": 1, "models_added": 1,
                 "search_gate": 1, "search_gate_module": "chunk-bdv2j0gp.js"},
 }
@@ -246,6 +250,6 @@ def test_real_esm_macho_tree_rewires_cleanly(extract_bun, postprocess, real_esm_
     assert errors == [] and totals["leftovers"] == [] and totals["ungiven_spawns"] == []
     if _tree_version(out) == "2.1.337":     # measured 2026-12-23, darwin-arm64
         want = {"modules": 4508, "js": 4254, "text": 108, "copied": 146, "templates": 1,
-                "self_spawns": 3, "context_globals": 1, "mod_sandboxes": 2, "tick_waits": 1,
-                "builtin_hooks": 1, "models_added": 1, "search_gate": 1}
+                "self_spawns": 3, "context_globals": 1, "mod_sandboxes": 2, "literal_contexts": 4,
+                "tick_waits": 1, "builtin_hooks": 1, "models_added": 1, "search_gate": 1}
         assert {k: totals[k] for k in want} == want
